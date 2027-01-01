@@ -1,0 +1,13 @@
+# Optional overlay for running an isolated fresh RAG Compose smoke alongside
+# another local Plato stack without colliding on observability host ports.
+services:
+  otel-collector:
+    ports: !reset []
+  tempo:
+    ports: !reset []
+  prometheus:
+    ports: !reset []
+  loki:
+    ports: !reset []
+  grafana:
+    ports: !reset []
