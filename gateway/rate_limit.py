@@ -102,21 +102,34 @@ class RateLimiter:
         retry_after_seconds = float(result[2]) / 1000.0
         return allowed, tokens_remaining, retry_after_seconds
 
-    async def check(self, tenant: Tenant, est_tokens: int) -> LimitResult:
-        # Request bucket first — cheap rejection for crude abuse
+    async def check_request_only(self, tenant: Tenant) -> LimitResult:
+        """Charge only the shared per-Tenant request bucket (used by RAG endpoints)."""
         ok_req, rem_req, retry_req = await self._check_bucket(
             f"rl:req:{tenant.id}",
             tenant.req_capacity,
             float(tenant.req_refill_per_sec),
             1,
         )
-
         if not ok_req:
             self._record_rejection(tenant, "requests", retry_req)
             return LimitResult(
-                allowed=False, bucket="requests",
-                tokens_remaining=rem_req, retry_after_seconds=retry_req,
+                allowed=False,
+                bucket="requests",
+                tokens_remaining=rem_req,
+                retry_after_seconds=retry_req,
             )
+        return LimitResult(
+            allowed=True,
+            bucket="requests",
+            tokens_remaining=rem_req,
+            retry_after_seconds=0.0,
+        )
+
+    async def check(self, tenant: Tenant, est_tokens: int) -> LimitResult:
+        # Request bucket first — cheap rejection for crude abuse
+        req_result = await self.check_request_only(tenant)
+        if not req_result.allowed:
+            return req_result
 
         # Token bucket — the real budget
         ok_tok, rem_tok, retry_tok = await self._check_bucket(

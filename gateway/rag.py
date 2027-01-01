@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,14 +25,73 @@ TEXT_MEDIA_TYPES = frozenset({"text/plain", "text/markdown"})
 TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 PDF_MEDIA_TYPE = "application/pdf"
 
+MAX_CONCURRENT_EMBED_PER_TENANT = 1
+MAX_CONCURRENT_EMBED_PER_GATEWAY = 2
+
+
+class EmbeddingGate:
+    """In-process, zero-queue admission control for single-gateway embedding work."""
+
+    def __init__(
+        self,
+        max_per_tenant: int = MAX_CONCURRENT_EMBED_PER_TENANT,
+        max_per_gateway: int = MAX_CONCURRENT_EMBED_PER_GATEWAY,
+    ) -> None:
+        self._max_per_tenant = max_per_tenant
+        self._max_per_gateway = max_per_gateway
+        self._active_total = 0
+        self._active_by_tenant: dict[str, int] = {}
+
+    @property
+    def active_total(self) -> int:
+        return self._active_total
+
+    def active_for(self, tenant_id: str) -> int:
+        return self._active_by_tenant.get(tenant_id, 0)
+
+    def try_acquire(self, tenant_id: str) -> bool:
+        if self._active_total >= self._max_per_gateway:
+            return False
+        tenant_active = self._active_by_tenant.get(tenant_id, 0)
+        if tenant_active >= self._max_per_tenant:
+            return False
+        self._active_total += 1
+        self._active_by_tenant[tenant_id] = tenant_active + 1
+        return True
+
+    def release(self, tenant_id: str) -> None:
+        tenant_active = self._active_by_tenant.get(tenant_id, 0)
+        if tenant_active <= 1:
+            self._active_by_tenant.pop(tenant_id, None)
+        else:
+            self._active_by_tenant[tenant_id] = tenant_active - 1
+        if self._active_total > 0:
+            self._active_total -= 1
+
+    @asynccontextmanager
+    async def slot(self, tenant_id: str):
+        if not self.try_acquire(tenant_id):
+            raise _rag_error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "embedding_saturated",
+                "Embedding capacity is currently saturated; retry shortly",
+            )
+        try:
+            yield
+        finally:
+            self.release(tenant_id)
+
+
+_embed_gate = EmbeddingGate()
 _embed_client: httpx.AsyncClient | None = None
 
 
 def init_client() -> None:
     global _embed_client
+    read_timeout = max(65.0, settings.rag_upload_timeout_seconds + 5.0)
     _embed_client = httpx.AsyncClient(
         base_url=settings.ollama_url,
-        timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0),
+        timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=10.0, pool=5.0),
     )
 
 
@@ -283,7 +343,14 @@ def _format_pgvector(vec: list[float]) -> str:
     return "[" + ",".join(f"{float(v):.8g}" for v in vec) + "]"
 
 
-async def embed_texts(texts: list[str]) -> list[list[float]]:
+async def embed_texts(texts: list[str], tenant_id: str | None = None) -> list[list[float]]:
+    if tenant_id is not None:
+        async with _embed_gate.slot(tenant_id):
+            return await _embed_texts_unchecked(texts)
+    return await _embed_texts_unchecked(texts)
+
+
+async def _embed_texts_unchecked(texts: list[str]) -> list[list[float]]:
     if _embed_client is None:
         raise _rag_error(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -640,9 +707,6 @@ async def _publish_document(
 async def upload_document(tenant: Tenant, index_name: str, upload: ParsedUpload) -> UploadResult:
     index_name = validate_index_name(index_name)
     media_type = _detect_media_type(upload.filename, upload.content_type)
-    text = await asyncio.to_thread(_extract_text, upload.raw_bytes, media_type)
-    chunks = chunk_text(text)
-    content_sha256 = hashlib.sha256(upload.raw_bytes).hexdigest()
 
     with tracer.start_as_current_span("rag.upload") as span:
         span.set_attribute("plato.tenant.id", tenant.id)
@@ -650,76 +714,100 @@ async def upload_document(tenant: Tenant, index_name: str, upload: ParsedUpload)
         span.set_attribute("rag.index", index_name)
         span.set_attribute("rag.media_type", media_type)
         span.set_attribute("rag.byte_size", len(upload.raw_bytes))
-        span.set_attribute("rag.chunk_count", len(chunks))
 
-        # Fast-path check before calling embeddings: identical retries are no-ops,
-        # and missing/stale expected_revision on different bytes fails fast.
-        async with db.conn() as c:
-            existing = await c.fetchrow(
-                """
-                SELECT d.id, d.content_sha256, d.revision, d.chunk_count
-                FROM rag_documents d
-                JOIN rag_indices i
-                  ON i.id = d.index_id
-                 AND i.tenant_id = d.tenant_id
-                WHERE i.tenant_id = $1 AND i.name = $2 AND d.filename = $3
-                """,
-                tenant.id,
-                index_name,
-                upload.filename,
-            )
-        if existing is not None:
-            if existing["content_sha256"] == content_sha256:
-                result = UploadResult(
-                    index=index_name,
-                    document_id=str(existing["id"]),
+        try:
+            async with asyncio.timeout(settings.rag_upload_timeout_seconds):
+                text = await asyncio.to_thread(_extract_text, upload.raw_bytes, media_type)
+                chunks = chunk_text(text)
+                content_sha256 = hashlib.sha256(upload.raw_bytes).hexdigest()
+                span.set_attribute("rag.chunk_count", len(chunks))
+
+                # Fast-path check before calling embeddings: identical retries are no-ops,
+                # and missing/stale expected_revision on different bytes fails fast.
+                async with db.conn() as c:
+                    existing = await c.fetchrow(
+                        """
+                        SELECT d.id, d.content_sha256, d.revision, d.chunk_count
+                        FROM rag_documents d
+                        JOIN rag_indices i
+                          ON i.id = d.index_id
+                         AND i.tenant_id = d.tenant_id
+                        WHERE i.tenant_id = $1 AND i.name = $2 AND d.filename = $3
+                        """,
+                        tenant.id,
+                        index_name,
+                        upload.filename,
+                    )
+                if existing is not None:
+                    if existing["content_sha256"] == content_sha256:
+                        result = UploadResult(
+                            index=index_name,
+                            document_id=str(existing["id"]),
+                            filename=upload.filename,
+                            revision=int(existing["revision"]),
+                            chunk_count=int(existing["chunk_count"]),
+                            outcome="noop",
+                            status_code=status.HTTP_200_OK,
+                        )
+                        span.set_attribute("rag.outcome", result.outcome)
+                        span.set_attribute("rag.revision", result.revision)
+                        log.info(
+                            "rag.upload.completed",
+                            tenant=tenant.name,
+                            index=index_name,
+                            outcome=result.outcome,
+                            revision=result.revision,
+                            chunk_count=result.chunk_count,
+                            media_type=media_type,
+                        )
+                        return result
+                    current_rev = int(existing["revision"])
+                    if upload.expected_revision is None:
+                        raise _rag_error(
+                            status.HTTP_409_CONFLICT,
+                            "revision_required",
+                            "expected_revision is required to replace an existing document",
+                            current_revision=current_rev,
+                        )
+                    if upload.expected_revision != current_rev:
+                        raise _rag_error(
+                            status.HTTP_412_PRECONDITION_FAILED,
+                            "revision_conflict",
+                            "expected_revision does not match the current revision",
+                            current_revision=current_rev,
+                        )
+
+                embeddings = await embed_texts(chunks, tenant_id=tenant.id)
+                result = await _publish_document(
+                    tenant=tenant,
+                    index_name=index_name,
                     filename=upload.filename,
-                    revision=int(existing["revision"]),
-                    chunk_count=int(existing["chunk_count"]),
-                    outcome="noop",
-                    status_code=status.HTTP_200_OK,
-                )
-                span.set_attribute("rag.outcome", result.outcome)
-                span.set_attribute("rag.revision", result.revision)
-                log.info(
-                    "rag.upload.completed",
-                    tenant=tenant.name,
-                    index=index_name,
-                    outcome=result.outcome,
-                    revision=result.revision,
-                    chunk_count=result.chunk_count,
+                    content_sha256=content_sha256,
                     media_type=media_type,
+                    chunks=chunks,
+                    embeddings=embeddings,
+                    expected_revision=upload.expected_revision,
                 )
-                return result
-            current_rev = int(existing["revision"])
-            if upload.expected_revision is None:
-                span.set_attribute("rag.error_code", "revision_required")
-                raise _rag_error(
-                    status.HTTP_409_CONFLICT,
-                    "revision_required",
-                    "expected_revision is required to replace an existing document",
-                    current_revision=current_rev,
-                )
-            if upload.expected_revision != current_rev:
-                span.set_attribute("rag.error_code", "revision_conflict")
-                raise _rag_error(
-                    status.HTTP_412_PRECONDITION_FAILED,
-                    "revision_conflict",
-                    "expected_revision does not match the current revision",
-                    current_revision=current_rev,
-                )
+        except TimeoutError as exc:
+            span.set_attribute("rag.error_code", "rag_deadline_exceeded")
+            log.warning("rag.upload.timeout", tenant=tenant.name, index=index_name)
+            raise _rag_error(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                "rag_deadline_exceeded",
+                "Upload processing deadline exceeded",
+            ) from exc
+        except HTTPException as exc:
+            code = exc.detail.get("code", "rag_error") if isinstance(exc.detail, dict) else "rag_error"
+            span.set_attribute("rag.error_code", code)
+            log.warning(
+                "rag.upload.rejected",
+                tenant=tenant.name,
+                index=index_name,
+                status_code=exc.status_code,
+                error_code=code,
+            )
+            raise
 
-        embeddings = await embed_texts(chunks)
-        result = await _publish_document(
-            tenant=tenant,
-            index_name=index_name,
-            filename=upload.filename,
-            content_sha256=content_sha256,
-            media_type=media_type,
-            chunks=chunks,
-            embeddings=embeddings,
-            expected_revision=upload.expected_revision,
-        )
         span.set_attribute("rag.outcome", result.outcome)
         span.set_attribute("rag.revision", result.revision)
         log.info(
@@ -888,30 +976,51 @@ async def query_index(tenant: Tenant, index_name: str, q: str, top_k: int) -> li
         span.set_attribute("rag.index", index_name)
         span.set_attribute("rag.top_k", top_k)
 
-        async with db.conn() as c:
-            idx = await c.fetchrow(
-                "SELECT id FROM rag_indices WHERE tenant_id = $1 AND name = $2",
-                tenant.id,
-                index_name,
-            )
-        if not idx:
-            span.set_attribute("rag.error_code", "index_not_found")
+        try:
+            async with asyncio.timeout(settings.rag_query_timeout_seconds):
+                async with db.conn() as c:
+                    idx = await c.fetchrow(
+                        "SELECT id FROM rag_indices WHERE tenant_id = $1 AND name = $2",
+                        tenant.id,
+                        index_name,
+                    )
+                if not idx:
+                    raise _rag_error(
+                        status.HTTP_404_NOT_FOUND,
+                        "index_not_found",
+                        "RAG index not found",
+                    )
+                index_id = idx["id"]
+
+                query_vec = (await embed_texts([q], tenant_id=tenant.id))[0]
+                query_vec_pg = _format_pgvector(query_vec)
+                cand_limit = max(top_k, RETRIEVAL_CANDIDATE_LIMIT)
+
+                async with db.conn() as c:
+                    dense = await fetch_dense_candidates(c, tenant.id, index_id, query_vec_pg, cand_limit)
+                    keyword = await fetch_keyword_candidates(c, tenant.id, index_id, q, cand_limit)
+
+                results = fuse_rrf(dense, keyword, top_k)
+        except TimeoutError as exc:
+            span.set_attribute("rag.error_code", "rag_deadline_exceeded")
+            log.warning("rag.query.timeout", tenant=tenant.name, index=index_name)
             raise _rag_error(
-                status.HTTP_404_NOT_FOUND,
-                "index_not_found",
-                "RAG index not found",
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                "rag_deadline_exceeded",
+                "Query processing deadline exceeded",
+            ) from exc
+        except HTTPException as exc:
+            code = exc.detail.get("code", "rag_error") if isinstance(exc.detail, dict) else "rag_error"
+            span.set_attribute("rag.error_code", code)
+            log.warning(
+                "rag.query.rejected",
+                tenant=tenant.name,
+                index=index_name,
+                status_code=exc.status_code,
+                error_code=code,
             )
-        index_id = idx["id"]
+            raise
 
-        query_vec = (await embed_texts([q]))[0]
-        query_vec_pg = _format_pgvector(query_vec)
-        cand_limit = max(top_k, RETRIEVAL_CANDIDATE_LIMIT)
-
-        async with db.conn() as c:
-            dense = await fetch_dense_candidates(c, tenant.id, index_id, query_vec_pg, cand_limit)
-            keyword = await fetch_keyword_candidates(c, tenant.id, index_id, q, cand_limit)
-
-        results = fuse_rrf(dense, keyword, top_k)
         span.set_attribute("rag.results_count", len(results))
         log.info(
             "rag.query.completed",

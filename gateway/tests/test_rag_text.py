@@ -132,7 +132,7 @@ def test_rag_auth_and_same_named_tenant_isolation_and_uniform_404(gateway_env: G
 
 
 def test_upload_and_query_validation_and_limits(gateway_env: GatewayEnv):
-    _, key_a = gateway_env.create_tenant("tenant-a")
+    _, key_a = gateway_env.create_tenant("tenant-a", req_capacity=50)
 
     # Invalid index names -> 422
     for bad_idx in ("Handbook", "bad_name!", "a.b", "-start", "end-"):

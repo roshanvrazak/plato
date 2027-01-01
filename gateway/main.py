@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from . import db, llm, rag
 from .auth import Tenant, require_tenant
-from .rate_limit import limiter
+from .rate_limit import LimitResult, limiter
 from .observability import setup_observability, log
 from decimal import Decimal
 from .budget import check_budget
@@ -46,6 +46,21 @@ def _estimate_input_and_output_tokens(body: dict) -> tuple[int, int]:
     return input_estimate, max_out
 
 
+def _request_limit_rejection(result: LimitResult) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(int(result.retry_after_seconds) + 1)},
+        content={
+            "error": {
+                "type": "rate_limit_exceeded",
+                "bucket": result.bucket,
+                "tokens_remaining": result.tokens_remaining,
+                "retry_after_seconds": round(result.retry_after_seconds, 2),
+            }
+        },
+    )
+
+
 async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
     """Shared pre-flight policy checks executed before contacting the upstream."""
     model = body.get("model")
@@ -56,18 +71,7 @@ async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
 
     result = await limiter.check(tenant, est_tokens)
     if not result.allowed:
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(int(result.retry_after_seconds) + 1)},
-            content={
-                "error": {
-                    "type": "rate_limit_exceeded",
-                    "bucket": result.bucket,
-                    "tokens_remaining": result.tokens_remaining,
-                    "retry_after_seconds": round(result.retry_after_seconds, 2),
-                }
-            },
-        )
+        return _request_limit_rejection(result)
 
     tc = await llm.check_token_allowance(tenant)
     if not tc.allowed:
@@ -129,6 +133,9 @@ async def rag_upload_document(
     request: Request,
     tenant: Tenant = Depends(require_tenant),
 ):
+    limit_result = await limiter.check_request_only(tenant)
+    if not limit_result.allowed:
+        return _request_limit_rejection(limit_result)
     rag.validate_index_name(name)
     upload = await rag.parse_upload_request(request)
     result = await rag.upload_document(tenant, name, upload)
@@ -151,6 +158,9 @@ async def rag_query(
     request: Request,
     tenant: Tenant = Depends(require_tenant),
 ):
+    limit_result = await limiter.check_request_only(tenant)
+    if not limit_result.allowed:
+        return _request_limit_rejection(limit_result)
     rag.validate_index_name(name)
     try:
         body = await request.json()
