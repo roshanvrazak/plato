@@ -435,11 +435,79 @@ async def _publish_document(
                 filename,
             )
             if doc_row is not None:
-                raise _rag_error(
-                    status.HTTP_409_CONFLICT,
-                    "document_exists",
-                    "Document already exists",
-                    current_revision=doc_row["revision"],
+                if doc_row["content_sha256"] == content_sha256:
+                    return UploadResult(
+                        index=index_name,
+                        document_id=str(doc_row["id"]),
+                        filename=filename,
+                        revision=int(doc_row["revision"]),
+                        chunk_count=int(doc_row["chunk_count"]),
+                        outcome="noop",
+                        status_code=status.HTTP_200_OK,
+                    )
+                current_rev = int(doc_row["revision"])
+                if expected_revision is None:
+                    raise _rag_error(
+                        status.HTTP_409_CONFLICT,
+                        "revision_required",
+                        "expected_revision is required to replace an existing document",
+                        current_revision=current_rev,
+                    )
+                if expected_revision != current_rev:
+                    raise _rag_error(
+                        status.HTTP_412_PRECONDITION_FAILED,
+                        "revision_conflict",
+                        "expected_revision does not match the current revision",
+                        current_revision=current_rev,
+                    )
+
+                new_rev = current_rev + 1
+                doc_id = doc_row["id"]
+                await c.execute(
+                    """
+                    UPDATE rag_documents
+                    SET content_sha256 = $1,
+                        media_type = $2,
+                        revision = $3,
+                        chunk_count = $4,
+                        updated_at = NOW()
+                    WHERE tenant_id = $5 AND index_id = $6 AND id = $7
+                    """,
+                    content_sha256,
+                    media_type,
+                    new_rev,
+                    len(chunks),
+                    tenant.id,
+                    index_id,
+                    doc_id,
+                )
+                await c.execute(
+                    "DELETE FROM rag_chunks WHERE tenant_id = $1 AND index_id = $2 AND document_id = $3",
+                    tenant.id,
+                    index_id,
+                    doc_id,
+                )
+                chunk_rows = [
+                    (tenant.id, index_id, doc_id, new_rev, pos, text, _format_pgvector(vec))
+                    for pos, (text, vec) in enumerate(zip(chunks, embeddings))
+                ]
+                await c.executemany(
+                    """
+                    INSERT INTO rag_chunks (
+                        tenant_id, index_id, document_id, revision, position, content, embedding
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
+                    """,
+                    chunk_rows,
+                )
+                return UploadResult(
+                    index=index_name,
+                    document_id=str(doc_id),
+                    filename=filename,
+                    revision=new_rev,
+                    chunk_count=len(chunks),
+                    outcome="replaced",
+                    status_code=status.HTTP_200_OK,
                 )
 
             new_doc = await c.fetchrow(
@@ -496,6 +564,63 @@ async def upload_document(tenant: Tenant, index_name: str, upload: ParsedUpload)
         span.set_attribute("rag.media_type", media_type)
         span.set_attribute("rag.byte_size", len(upload.raw_bytes))
         span.set_attribute("rag.chunk_count", len(chunks))
+
+        # Fast-path check before calling embeddings: identical retries are no-ops,
+        # and missing/stale expected_revision on different bytes fails fast.
+        async with db.conn() as c:
+            existing = await c.fetchrow(
+                """
+                SELECT d.id, d.content_sha256, d.revision, d.chunk_count
+                FROM rag_documents d
+                JOIN rag_indices i
+                  ON i.id = d.index_id
+                 AND i.tenant_id = d.tenant_id
+                WHERE i.tenant_id = $1 AND i.name = $2 AND d.filename = $3
+                """,
+                tenant.id,
+                index_name,
+                upload.filename,
+            )
+        if existing is not None:
+            if existing["content_sha256"] == content_sha256:
+                result = UploadResult(
+                    index=index_name,
+                    document_id=str(existing["id"]),
+                    filename=upload.filename,
+                    revision=int(existing["revision"]),
+                    chunk_count=int(existing["chunk_count"]),
+                    outcome="noop",
+                    status_code=status.HTTP_200_OK,
+                )
+                span.set_attribute("rag.outcome", result.outcome)
+                span.set_attribute("rag.revision", result.revision)
+                log.info(
+                    "rag.upload.completed",
+                    tenant=tenant.name,
+                    index=index_name,
+                    outcome=result.outcome,
+                    revision=result.revision,
+                    chunk_count=result.chunk_count,
+                    media_type=media_type,
+                )
+                return result
+            current_rev = int(existing["revision"])
+            if upload.expected_revision is None:
+                span.set_attribute("rag.error_code", "revision_required")
+                raise _rag_error(
+                    status.HTTP_409_CONFLICT,
+                    "revision_required",
+                    "expected_revision is required to replace an existing document",
+                    current_revision=current_rev,
+                )
+            if upload.expected_revision != current_rev:
+                span.set_attribute("rag.error_code", "revision_conflict")
+                raise _rag_error(
+                    status.HTTP_412_PRECONDITION_FAILED,
+                    "revision_conflict",
+                    "expected_revision does not match the current revision",
+                    current_revision=current_rev,
+                )
 
         embeddings = await embed_texts(chunks)
         result = await _publish_document(
