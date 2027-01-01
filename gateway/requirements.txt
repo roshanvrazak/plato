@@ -17,3 +17,4 @@ opentelemetry-instrumentation-asyncpg==0.48b0
 setuptools==80.9.0
 structlog==24.4.0
 redis==5.0.8
+python-multipart==0.0.12

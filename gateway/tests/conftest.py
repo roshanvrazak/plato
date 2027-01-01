@@ -21,18 +21,66 @@ GATEWAY_DIR = REPO_ROOT / "gateway"
 POSTGRES_INIT_DIR = REPO_ROOT / "infra" / "docker-compose" / "postgres-init"
 
 UPSTREAM_SCRIPT = r'''
+import hashlib
 import json
+import math
+import re
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATE = {"requests": [], "next_mode": "ok", "next_status": 200, "next_usage": None, "next_chunks": None}
+STATE = {
+    "requests": [],
+    "embed_requests": [],
+    "next_mode": "ok",
+    "next_status": 200,
+    "next_usage": None,
+    "next_chunks": None,
+    "embed_mode": "ok",
+    "embed_status": 500,
+    "embed_delay_s": 0.0,
+    "embed_dim": 768,
+    "embed_overrides": {},
+    "embed_fail_count": 0,
+    "embed_active": 0,
+    "embed_max_active": 0,
+    "embed_lock": threading.Lock(),
+}
 
 def reset():
     STATE["requests"] = []
+    STATE["embed_requests"] = []
     STATE["next_mode"] = "ok"
     STATE["next_status"] = 200
     STATE["next_usage"] = None
     STATE["next_chunks"] = None
+    STATE["embed_mode"] = "ok"
+    STATE["embed_status"] = 500
+    STATE["embed_delay_s"] = 0.0
+    STATE["embed_dim"] = 768
+    STATE["embed_overrides"] = {}
+    STATE["embed_fail_count"] = 0
+    STATE["embed_active"] = 0
+    STATE["embed_max_active"] = 0
+
+def deterministic_vector(text: str, dim: int = 768) -> list[float]:
+    for needle, vec in STATE["embed_overrides"].items():
+        if needle in text:
+            if len(vec) < dim:
+                return list(vec) + [0.0] * (dim - len(vec))
+            return list(vec[:dim])
+    tokens = re.findall(r"[a-z0-9_]+", text.lower())
+    vec = [0.0] * dim
+    if not tokens:
+        vec[0] = 1.0
+        return vec
+    for tok in tokens:
+        h = int(hashlib.sha256(tok.encode("utf-8")).hexdigest(), 16)
+        idx = h % dim
+        sign = 1.0 if ((h >> 16) & 1) == 0 else -1.0
+        vec[idx] += sign
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -55,7 +103,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/__stats":
-            self._send_json(200, {"count": len(STATE["requests"]), "requests": STATE["requests"]})
+            self._send_json(200, {
+                "count": len(STATE["requests"]),
+                "requests": STATE["requests"],
+                "embed_count": len(STATE["embed_requests"]),
+                "embed_requests": STATE["embed_requests"],
+                "embed_active": STATE["embed_active"],
+                "embed_max_active": STATE["embed_max_active"],
+            })
             return
         if self.path == "/healthz":
             self._send_json(200, {"status": "ok"})
@@ -69,11 +124,58 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/__config":
             cfg = self._read_json()
-            for k in ("next_mode", "next_status", "next_usage", "next_chunks"):
+            for k in (
+                "next_mode", "next_status", "next_usage", "next_chunks",
+                "embed_mode", "embed_status", "embed_delay_s", "embed_dim",
+                "embed_overrides", "embed_fail_count",
+            ):
                 if k in cfg:
                     STATE[k] = cfg[k]
             self._send_json(200, {"ok": True})
             return
+        if self.path == "/api/embed":
+            body = self._read_json()
+            inputs = body.get("input", [])
+            if isinstance(inputs, str):
+                inputs = [inputs]
+            with STATE["embed_lock"]:
+                STATE["embed_requests"].append({"model": body.get("model"), "count": len(inputs)})
+                STATE["embed_active"] += 1
+                if STATE["embed_active"] > STATE["embed_max_active"]:
+                    STATE["embed_max_active"] = STATE["embed_active"]
+                mode = STATE["embed_mode"]
+                err_status = STATE["embed_status"]
+                delay = STATE["embed_delay_s"]
+                dim = STATE["embed_dim"]
+                if STATE["embed_fail_count"] > 0:
+                    STATE["embed_fail_count"] -= 1
+                    mode = "http_error"
+            try:
+                if delay > 0:
+                    time.sleep(delay)
+                if mode == "http_error":
+                    self._send_json(err_status, {"error": "embedding upstream error"})
+                    return
+                if mode == "bad_dim":
+                    self._send_json(200, {"embeddings": [[0.1, 0.2] for _ in inputs]})
+                    return
+                if mode == "bad_count":
+                    self._send_json(200, {"embeddings": []})
+                    return
+                if mode == "bad_json":
+                    raw = b"not-json"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                vectors = [deterministic_vector(t, dim) for t in inputs]
+                self._send_json(200, {"model": body.get("model"), "embeddings": vectors})
+                return
+            finally:
+                with STATE["embed_lock"]:
+                    STATE["embed_active"] -= 1
         if self.path != "/v1/chat/completions":
             self._send_json(404, {"error": "not found"})
             return
@@ -252,9 +354,15 @@ class GatewayEnv:
         return res.stdout.strip()
 
     def reset_state(self) -> None:
-        self.psql("TRUNCATE TABLE usage_log, tenants CASCADE;")
+        self.psql("TRUNCATE TABLE rag_chunks, rag_documents, rag_indices, usage_log, tenants CASCADE;")
         _run(["docker", "exec", self.redis_container, "redis-cli", "FLUSHALL"])
         self.reset_upstream()
+
+    def psql_raw(self, sql: str) -> subprocess.CompletedProcess:
+        return _run([
+            "docker", "exec", self.pg_container,
+            "psql", "-U", "plato", "-d", "plato", "-v", "ON_ERROR_STOP=1", "-t", "-A", "-F", "|", "-c", sql,
+        ], check=False)
 
     def create_tenant(
         self,
@@ -367,6 +475,7 @@ def gateway_env() -> Iterator[GatewayEnv]:
             "-e", f"REDIS_URL=redis://{rd}:6379/0",
             "-e", f"LITELLM_URL=http://{up}:4000",
             "-e", f"LITELLM_API_KEY={litellm_key}",
+            "-e", f"OLLAMA_URL=http://{up}:4000",
             "-e", "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317",
             img,
         ])

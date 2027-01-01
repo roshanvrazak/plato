@@ -1,8 +1,8 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Request
 from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from . import db, llm
+from . import db, llm, rag
 from .auth import Tenant, require_tenant
 from .rate_limit import limiter
 from .observability import setup_observability, log
@@ -19,8 +19,10 @@ async def lifespan(app: FastAPI):
     await db.init_pool()
     await limiter.init()
     llm.init_client()
+    rag.init_client()
     log.info("plato.startup")
     yield
+    await rag.close_client()
     await llm.close_client()
     await limiter.close()
     await db.close_pool()
@@ -119,3 +121,59 @@ async def chat_completions(body: dict, tenant: Tenant = Depends(require_tenant))
         return await llm.stream_chat_completion(tenant, body)
     data, headers = await llm.chat_completion(tenant, body)
     return JSONResponse(content=data, headers=headers)
+
+
+@app.post("/v1/rag/indices/{name}/documents")
+async def rag_upload_document(
+    name: str,
+    request: Request,
+    tenant: Tenant = Depends(require_tenant),
+):
+    rag.validate_index_name(name)
+    upload = await rag.parse_upload_request(request)
+    result = await rag.upload_document(tenant, name, upload)
+    return JSONResponse(
+        status_code=result.status_code,
+        content={
+            "index": result.index,
+            "document_id": result.document_id,
+            "filename": result.filename,
+            "revision": result.revision,
+            "chunk_count": result.chunk_count,
+            "outcome": result.outcome,
+        },
+    )
+
+
+@app.post("/v1/rag/indices/{name}/query")
+async def rag_query(
+    name: str,
+    request: Request,
+    tenant: Tenant = Depends(require_tenant),
+):
+    rag.validate_index_name(name)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"code": "invalid_query", "message": "Request body must be valid JSON"}},
+        )
+    q, top_k = rag.validate_query_body(body)
+    results = await rag.query_index(tenant, name, q, top_k)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "index": name,
+            "results": [
+                {
+                    "document_id": r.document_id,
+                    "filename": r.filename,
+                    "revision": r.revision,
+                    "position": r.position,
+                    "text": r.text,
+                }
+                for r in results
+            ],
+        },
+    )
