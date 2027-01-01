@@ -714,6 +714,85 @@ async def fetch_dense_candidates(
     return [dict(r) for r in rows]
 
 
+RRF_K = 60
+RETRIEVAL_CANDIDATE_LIMIT = 50
+
+
+async def fetch_keyword_candidates(
+    conn: Any,
+    tenant_id: str,
+    index_id: str,
+    query_text: str,
+    limit: int,
+) -> list[dict[str, Any]]:
+    # Build a safe OR-combined tsquery from plainto_tsquery so distinctive terms
+    # still retrieve passages when other query terms are phrased differently;
+    # ts_rank_cd naturally promotes chunks matching more query terms.
+    rows = await conn.fetch(
+        """
+        WITH parsed AS (
+            SELECT plainto_tsquery('english', $4) AS raw_q
+        ),
+        or_q AS (
+            SELECT CASE
+                WHEN numnode(raw_q) > 0
+                THEN replace(raw_q::text, ' & ', ' | ')::tsquery
+                ELSE NULL::tsquery
+            END AS query
+            FROM parsed
+        )
+        SELECT c.id, c.tenant_id, c.index_id, c.document_id, d.filename, c.revision,
+               c.position, c.content,
+               ROW_NUMBER() OVER (ORDER BY ts_rank_cd(c.content_tsv, or_q.query) DESC, c.id ASC) AS rnk
+        FROM rag_chunks c
+        JOIN rag_documents d
+          ON d.id = c.document_id
+         AND d.index_id = c.index_id
+         AND d.tenant_id = c.tenant_id
+        CROSS JOIN or_q
+        WHERE c.tenant_id = $1
+          AND c.index_id = $2
+          AND or_q.query IS NOT NULL
+          AND c.content_tsv @@ or_q.query
+        ORDER BY ts_rank_cd(c.content_tsv, or_q.query) DESC, c.id ASC
+        LIMIT $3
+        """,
+        tenant_id,
+        index_id,
+        limit,
+        query_text,
+    )
+    return [dict(r) for r in rows]
+
+
+def fuse_rrf(
+    dense_candidates: list[dict[str, Any]],
+    keyword_candidates: list[dict[str, Any]],
+    top_k: int,
+) -> list[RetrievedChunk]:
+    scores: dict[str, float] = {}
+    records: dict[str, dict[str, Any]] = {}
+    for branch in (dense_candidates, keyword_candidates):
+        for row in branch:
+            cid = str(row["id"])
+            records[cid] = row
+            scores[cid] = scores.get(cid, 0.0) + 1.0 / (RRF_K + int(row["rnk"]))
+    ranked_ids = sorted(
+        scores.keys(),
+        key=lambda cid: (-scores[cid], records[cid]["filename"], int(records[cid]["position"]), cid),
+    )[:top_k]
+    return [
+        RetrievedChunk(
+            document_id=str(records[cid]["document_id"]),
+            filename=records[cid]["filename"],
+            revision=int(records[cid]["revision"]),
+            position=int(records[cid]["position"]),
+            text=records[cid]["content"],
+        )
+        for cid in ranked_ids
+    ]
+
+
 async def query_index(tenant: Tenant, index_name: str, q: str, top_k: int) -> list[RetrievedChunk]:
     index_name = validate_index_name(index_name)
     with tracer.start_as_current_span("rag.query") as span:
@@ -739,20 +818,13 @@ async def query_index(tenant: Tenant, index_name: str, q: str, top_k: int) -> li
 
         query_vec = (await embed_texts([q]))[0]
         query_vec_pg = _format_pgvector(query_vec)
+        cand_limit = max(top_k, RETRIEVAL_CANDIDATE_LIMIT)
 
         async with db.conn() as c:
-            candidates = await fetch_dense_candidates(c, tenant.id, index_id, query_vec_pg, top_k)
+            dense = await fetch_dense_candidates(c, tenant.id, index_id, query_vec_pg, cand_limit)
+            keyword = await fetch_keyword_candidates(c, tenant.id, index_id, q, cand_limit)
 
-        results = [
-            RetrievedChunk(
-                document_id=str(r["document_id"]),
-                filename=r["filename"],
-                revision=int(r["revision"]),
-                position=int(r["position"]),
-                text=r["content"],
-            )
-            for r in candidates
-        ]
+        results = fuse_rrf(dense, keyword, top_k)
         span.set_attribute("rag.results_count", len(results))
         log.info(
             "rag.query.completed",
