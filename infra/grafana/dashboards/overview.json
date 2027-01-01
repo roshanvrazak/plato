@@ -25,7 +25,7 @@
       "datasource": {
         "default": false,
         "type": "grafana-postgresql-datasource",
-        "uid": "ffokkem6vlwqod"
+        "uid": "plato-postgres"
       },
       "fieldConfig": {
         "defaults": {
@@ -102,12 +102,12 @@
         {
           "datasource": {
             "type": "grafana-postgresql-datasource",
-            "uid": "ffokkem6vlwqod"
+            "uid": "plato-postgres"
           },
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  t.name AS tenant,\n  t.daily_budget_pence / 100.0 AS \"Budget (£)\",\n  COALESCE(SUM(u.cost_pence), 0) / 100.0 AS \"Spent (£)\",\n  CASE WHEN t.daily_budget_pence = 0 THEN 0\n       ELSE ROUND(100.0 * COALESCE(SUM(u.cost_pence), 0) / t.daily_budget_pence, 1)\n  END AS \"Utilisation (%)\"\nFROM tenants t\nLEFT JOIN usage_log u\n  ON u.tenant_id = t.id\n AND u.status_code < 400\n AND u.created_at >= date_trunc('day', NOW() AT TIME ZONE 'Europe/London')\n                     AT TIME ZONE 'Europe/London' AT TIME ZONE 'UTC'\nGROUP BY t.name, t.daily_budget_pence\nORDER BY \"Utilisation (%)\" DESC;",
+          "rawSql": "SELECT\n  t.name AS tenant,\n  t.daily_budget_pence / 100.0 AS \"Budget (£)\",\n  COALESCE(SUM(u.cost_pence), 0) / 100.0 AS \"Spent (£, simulated)\",\n  CASE WHEN t.daily_budget_pence = 0 THEN 0\n       ELSE ROUND(100.0 * COALESCE(SUM(u.cost_pence), 0) / t.daily_budget_pence, 1)\n  END AS \"Utilisation (%)\"\nFROM tenants t\nLEFT JOIN usage_log u\n  ON u.tenant_id = t.id\n AND u.status_code < 400\n AND u.created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/London') AT TIME ZONE 'Europe/London')\nGROUP BY t.name, t.daily_budget_pence\nORDER BY \"Utilisation (%)\" DESC;",
           "refId": "A",
           "sql": {
             "columns": [
@@ -128,14 +128,15 @@
           }
         }
       ],
-      "title": "Panel Title",
+      "title": "Simulated Daily Budget Utilisation by Tenant (Europe/London)",
+      "description": "Spend shown here is simulated from local model aliases (e.g. local-llama3-simulated). No paid provider is billed.",
       "type": "barchart"
     },
     {
       "datasource": {
         "default": false,
         "type": "grafana-postgresql-datasource",
-        "uid": "ffokkem6vlwqod"
+        "uid": "plato-postgres"
       },
       "fieldConfig": {
         "defaults": {
@@ -213,12 +214,12 @@
         {
           "datasource": {
             "type": "grafana-postgresql-datasource",
-            "uid": "ffokkem6vlwqod"
+            "uid": "plato-postgres"
           },
           "editorMode": "code",
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT\n  t.name AS tenant,\n  COALESCE(SUM(u.cost_pence), 0) / 100.0 AS \"Spend today (£)\"\nFROM tenants t\nLEFT JOIN usage_log u\n  ON u.tenant_id = t.id\n AND u.status_code < 400\n AND u.created_at >= date_trunc('day', NOW() AT TIME ZONE 'Europe/London')\n                     AT TIME ZONE 'Europe/London' AT TIME ZONE 'UTC'\nGROUP BY t.name\nORDER BY \"Spend today (£)\" DESC;",
+          "rawSql": "SELECT\n  t.name AS tenant,\n  COALESCE(SUM(u.cost_pence), 0) / 100.0 AS \"Simulated spend today (£)\"\nFROM tenants t\nLEFT JOIN usage_log u\n  ON u.tenant_id = t.id\n AND u.status_code < 400\n AND u.created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/London') AT TIME ZONE 'Europe/London')\nGROUP BY t.name\nORDER BY \"Simulated spend today (£)\" DESC;",
           "refId": "A",
           "sql": {
             "columns": [
@@ -239,7 +240,8 @@
           }
         }
       ],
-      "title": "Panel TitleDaily spend by tenant (£)",
+      "title": "Simulated Daily Spend by Tenant (£, Europe/London)",
+      "description": "Illustrative simulated spend derived from usage_log for the current Europe/London calendar day. No paid provider is billed.",
       "type": "barchart"
     },
     {
@@ -432,7 +434,7 @@
           "refId": "A"
         }
       ],
-      "title": "streaming tilt millisecconds",
+      "title": "Streaming TTFT p95 (ms)",
       "type": "timeseries"
     },
     {
@@ -528,7 +530,7 @@
           "refId": "A"
         }
       ],
-      "title": "Panel Title",
+      "title": "Output Tokens / sec",
       "type": "timeseries"
     }
   ],

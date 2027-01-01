@@ -10,14 +10,16 @@ from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExp
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
 import structlog
+from .settings import settings
 
 
 def setup_observability(service_name: str = "plato-gateway") -> None:
     resource = Resource.create({"service.name": service_name})
+    endpoint = settings.otel_exporter_otlp_endpoint
 
     # Traces
     tp = TracerProvider(resource=resource)
-    tp.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint="http://localhost:4317", insecure=True)))
+    tp.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, insecure=True)))
     trace.set_tracer_provider(tp)
 
     # Metrics
@@ -25,7 +27,7 @@ def setup_observability(service_name: str = "plato-gateway") -> None:
         resource=resource,
         metric_readers=[
             PeriodicExportingMetricReader(
-                OTLPMetricExporter(endpoint="http://localhost:4317", insecure=True),
+                OTLPMetricExporter(endpoint=endpoint, insecure=True),
                 export_interval_millis=10_000,
             )
         ],
@@ -66,5 +68,9 @@ ttft_histogram = meter.create_histogram(
     "plato.streaming.ttft",
     description="Time to first token",
     unit="ms",
+)
+stream_interruption_counter = meter.create_counter(
+    "plato.streaming.interruptions",
+    description="Streaming requests interrupted or failing before completing with final usage",
 )
 log = structlog.get_logger()

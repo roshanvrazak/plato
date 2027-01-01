@@ -1,0 +1,74 @@
+services:
+  postgres:
+    ports: !reset []
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "plato", "-d", "plato"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    ports: !reset []
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  litellm:
+    ports: !reset []
+    extra_hosts: !reset []
+    volumes:
+      - ./litellm-demo.yaml:/app/config.yaml:ro
+    environment:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_MASTER_KEY: ${PLATO_LITELLM_KEY:?Set a local LiteLLM key before starting the demo}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  ollama:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  grafana:
+    volumes:
+      - ./grafana-datasources-demo.yaml:/etc/grafana/provisioning/datasources/ds.yaml:ro
+      - ./grafana-dashboards-demo.yaml:/etc/grafana/provisioning/dashboards/plato.yaml:ro
+      - ../grafana/dashboards:/etc/grafana/provisioning/dashboards/plato:ro
+
+  gateway:
+    build: ../../gateway
+    environment:
+      DATABASE_URL: postgresql://plato:plato@postgres:5432/plato
+      REDIS_URL: redis://redis:6379/0
+      LITELLM_URL: http://litellm:4000
+      LITELLM_API_KEY: ${PLATO_LITELLM_KEY:?Set a local LiteLLM key before starting the demo}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "127.0.0.1:${PLATO_DEMO_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      litellm:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+volumes:
+  ollama-data:

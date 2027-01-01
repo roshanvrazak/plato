@@ -20,6 +20,7 @@ from opentelemetry import trace
 
 
 LONDON = ZoneInfo("Europe/London")
+UTC = ZoneInfo("UTC")
 
 
 @dataclass
@@ -44,12 +45,33 @@ budget_spent_gauge = meter.create_up_down_counter(
 )
 
 
-async def _spent_today_pence(tenant_id: str) -> Decimal:
+def start_of_day_london_utc(now: datetime | None = None) -> datetime:
+    """Return the UTC instant corresponding to midnight at the start of `now`'s
+    Europe/London calendar day."""
+    now_london = (now or datetime.now(LONDON)).astimezone(LONDON)
+    start_of_day_london = datetime.combine(now_london.date(), time.min, tzinfo=LONDON)
+    return start_of_day_london.astimezone(UTC)
+
+
+def _seconds_until_midnight_london(now: datetime | None = None) -> int:
+    """Seconds until the next Europe/London midnight.
+
+    Converts both endpoints to UTC before subtracting so spring-forward (23h)
+    and fall-back (25h) days produce exact elapsed durations instead of PEP 495
+    wall-clock differences.
+    """
+    now_london = (now or datetime.now(LONDON)).astimezone(LONDON)
+    tomorrow_midnight = datetime.combine(
+        now_london.date() + timedelta(days=1), time.min, tzinfo=LONDON,
+    )
+    seconds = int((tomorrow_midnight.astimezone(UTC) - now_london.astimezone(UTC)).total_seconds())
+    return max(1, seconds)
+
+
+async def _spent_today_pence(tenant_id: str, now: datetime | None = None) -> Decimal:
     """Sum cost_pence for this tenant since today's midnight in Europe/London,
     converted to UTC for the query."""
-    now_london = datetime.now(LONDON)
-    start_of_day_london = datetime.combine(now_london.date(), time.min, tzinfo=LONDON)
-    start_utc = start_of_day_london.astimezone(ZoneInfo("UTC"))
+    start_utc = start_of_day_london_utc(now)
 
     async with db.conn() as c:
         spent = await c.fetchval(
@@ -65,16 +87,10 @@ async def _spent_today_pence(tenant_id: str) -> Decimal:
     return Decimal(spent or 0)
 
 
-def _seconds_until_midnight_london() -> int:
-    now = datetime.now(LONDON)
-    tomorrow_midnight = datetime.combine(
-        now.date() + timedelta(days=1), time.min, tzinfo=LONDON,
-    )
-    return int((tomorrow_midnight - now).total_seconds())
-
-
-async def check_budget(tenant: Tenant, estimated_cost: Decimal) -> BudgetCheck:
-    spent = await _spent_today_pence(tenant.id)
+async def check_budget(
+    tenant: Tenant, estimated_cost: Decimal, now: datetime | None = None
+) -> BudgetCheck:
+    spent = await _spent_today_pence(tenant.id, now=now)
     would_be = spent + estimated_cost
 
     if would_be > tenant.daily_budget_pence:
@@ -89,7 +105,7 @@ async def check_budget(tenant: Tenant, estimated_cost: Decimal) -> BudgetCheck:
             spent_today_pence=spent,
             budget_pence=tenant.daily_budget_pence,
             estimated_cost_pence=estimated_cost,
-            retry_after_seconds=_seconds_until_midnight_london(),
+            retry_after_seconds=_seconds_until_midnight_london(now=now),
         )
 
     return BudgetCheck(

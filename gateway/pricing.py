@@ -18,6 +18,11 @@ PRICING: dict[str, ModelPrice] = {
     "local-llama3": ModelPrice(Decimal("0.0"), Decimal("0.0")),
     "ollama/llama3.2:3b": ModelPrice(Decimal("0.0"), Decimal("0.0")),
 
+    # Demo-only alias pointing to the same local Ollama model with an explicitly
+    # simulated price so spend tracking and budget rejections can be demonstrated
+    # without calling a paid provider.
+    "local-llama3-simulated": ModelPrice(Decimal("1.00"), Decimal("2.00")),
+
     # Anthropic via direct API (pence per 1k tokens; GBP rough conversion of USD list prices)
     "anthropic/claude-3-5-haiku-20241022": ModelPrice(Decimal("0.08"), Decimal("0.40")),
     "anthropic/claude-3-5-sonnet-20241022": ModelPrice(Decimal("0.24"), Decimal("1.20")),
@@ -27,6 +32,13 @@ PRICING: dict[str, ModelPrice] = {
         Decimal("0.24"), Decimal("1.20"),
     ),
 }
+
+SIMULATED_MODELS: frozenset[str] = frozenset({"local-llama3-simulated"})
+
+
+def is_simulated_price(model: str) -> bool:
+    """Return True if the model's pricing is simulated for local demo purposes."""
+    return model in SIMULATED_MODELS
 
 
 def cost_pence(model: str, input_tokens: int, output_tokens: int) -> Decimal:

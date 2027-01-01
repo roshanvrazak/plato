@@ -5,11 +5,15 @@ asyncpg==0.30.0
 pydantic==2.9.2
 pydantic-settings==2.6.0
 typer==0.12.5
+# Typer 0.12 uses Click's pre-8.2 argument API.
+click==8.1.8
 opentelemetry-api==1.27.0
 opentelemetry-sdk==1.27.0
 opentelemetry-exporter-otlp-proto-grpc==1.27.0
 opentelemetry-instrumentation-fastapi==0.48b0
 opentelemetry-instrumentation-httpx==0.48b0
 opentelemetry-instrumentation-asyncpg==0.48b0
+# This OpenTelemetry release imports pkg_resources at runtime.
+setuptools==80.9.0
 structlog==24.4.0
 redis==5.0.8

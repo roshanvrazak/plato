@@ -30,25 +30,29 @@ app = FastAPI(title="plato-gateway", version="0.3.0", lifespan=lifespan)
 FastAPIInstrumentor.instrument_app(app)
 
 
-def _estimate_tokens(body: dict) -> int:
+def _estimate_input_and_output_tokens(body: dict) -> tuple[int, int]:
     """Cheap pre-flight estimate: sum message content length / 4 (chars-per-token rule of thumb)
     plus requested max_tokens. Conservative — we'd rather slightly over-estimate."""
-    msg_chars = sum(len(m.get("content", "")) for m in body.get("messages", []))
+    msg_chars = sum(
+        len(m.get("content", ""))
+        for m in body.get("messages", [])
+        if isinstance(m, dict) and isinstance(m.get("content"), str)
+    )
     input_estimate = max(1, msg_chars // 4)
-    max_out = body.get("max_tokens", 512)
-    return input_estimate + max_out
+    raw_max = body.get("max_tokens")
+    max_out = 512 if raw_max is None else max(0, int(raw_max))
+    return input_estimate, max_out
 
 
-@app.get("/healthz")
-async def healthz():
-    return {"status": "ok"}
+async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
+    """Shared pre-flight policy checks executed before contacting the upstream."""
+    model = body.get("model")
+    llm.check_model_allowed(tenant, model)
 
+    est_input_tokens, max_out_tokens = _estimate_input_and_output_tokens(body)
+    est_tokens = est_input_tokens + max_out_tokens
 
-@app.post("/v1/chat/completions")
-async def chat_completions(body: dict, tenant: Tenant = Depends(require_tenant)):
-    est_tokens = _estimate_tokens(body)
     result = await limiter.check(tenant, est_tokens)
-
     if not result.allowed:
         return JSONResponse(
             status_code=429,
@@ -63,15 +67,23 @@ async def chat_completions(body: dict, tenant: Tenant = Depends(require_tenant))
             },
         )
 
+    tc = await llm.check_token_allowance(tenant)
+    if not tc.allowed:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(tc.retry_after_seconds)},
+            content={
+                "error": {
+                    "type": "token_allowance_exceeded",
+                    "reason": "rolling_token_budget_exhausted",
+                    "tokens_used": tc.tokens_used,
+                    "daily_token_budget": tc.daily_token_budget,
+                    "retry_after_seconds": tc.retry_after_seconds,
+                }
+            },
+        )
 
-
-    # Budget check
-    model = body.get("model", "")
-    msg_chars = sum(len(m.get("content", "")) for m in body.get("messages", []))
-    est_input_tokens = max(1, msg_chars // 4)
-    max_out_tokens = body.get("max_tokens", 512)
-    est_cost = estimate_cost_pence(model, est_input_tokens, max_out_tokens)
-
+    est_cost = estimate_cost_pence(model or "", est_input_tokens, max_out_tokens)
     bc = await check_budget(tenant, est_cost)
     if not bc.allowed:
         return JSONResponse(
@@ -89,8 +101,21 @@ async def chat_completions(body: dict, tenant: Tenant = Depends(require_tenant))
             },
         )
 
+    return None
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok"}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(body: dict, tenant: Tenant = Depends(require_tenant)):
+    rejection = await _enforce_policies(tenant, body)
+    if rejection is not None:
+        return rejection
+
     if body.get("stream"):
-        from fastapi.responses import StreamingResponse
-        gen = llm.stream_chat_completion(tenant, body)
-        return StreamingResponse(gen, media_type="text/event-stream")
-    return await llm.chat_completion(tenant, body)
+        return await llm.stream_chat_completion(tenant, body)
+    data, headers = await llm.chat_completion(tenant, body)
+    return JSONResponse(content=data, headers=headers)
