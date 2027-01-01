@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import re
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from fastapi import HTTPException, Request, status
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 
@@ -87,13 +91,94 @@ def _detect_media_type(filename: str, part_content_type: str | None) -> str:
     lower_name = filename.lower()
     if declared in TEXT_MEDIA_TYPES:
         return declared
-    if declared == "application/octet-stream" and any(lower_name.endswith(ext) for ext in TEXT_EXTENSIONS):
-        return "text/markdown" if lower_name.endswith(".md") else "text/plain"
+    if declared == PDF_MEDIA_TYPE:
+        return PDF_MEDIA_TYPE
+    if declared == "application/octet-stream":
+        if lower_name.endswith(".pdf"):
+            return PDF_MEDIA_TYPE
+        if any(lower_name.endswith(ext) for ext in TEXT_EXTENSIONS):
+            return "text/markdown" if lower_name.endswith(".md") else "text/plain"
     raise _rag_error(
         status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
         "unsupported_media_type",
-        "Only UTF-8 text uploads are supported",
+        "Only UTF-8 text and text-extractable PDF uploads are supported",
     )
+
+
+def _extract_pdf_text(raw: bytes) -> str:
+    if not raw.startswith(b"%PDF-"):
+        raise _rag_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "invalid_pdf",
+            "Uploaded PDF is unreadable or malformed",
+        )
+    try:
+        reader = PdfReader(io.BytesIO(raw), strict=False)
+    except (PdfReadError, ValueError, OSError, KeyError, TypeError) as exc:
+        raise _rag_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "invalid_pdf",
+            "Uploaded PDF is unreadable or malformed",
+        ) from exc
+
+    if reader.is_encrypted:
+        raise _rag_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "pdf_encrypted",
+            "Encrypted PDFs are not supported",
+        )
+
+    try:
+        page_count = len(reader.pages)
+    except Exception as exc:
+        raise _rag_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "invalid_pdf",
+            "Uploaded PDF is unreadable or malformed",
+        ) from exc
+
+    if page_count > settings.rag_max_pdf_pages:
+        raise _rag_error(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            "too_many_pages",
+            f"PDF exceeds the {settings.rag_max_pdf_pages}-page limit",
+        )
+
+    parts: list[str] = []
+    total_chars = 0
+    for page in reader.pages:
+        try:
+            page_text = (page.extract_text() or "").replace("\x00", "")
+        except Exception as exc:
+            raise _rag_error(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "invalid_pdf",
+                "Failed to extract text from PDF",
+            ) from exc
+        if page_text.strip():
+            parts.append(page_text.strip())
+            total_chars += len(page_text.strip()) + 2
+            if total_chars - 2 > settings.rag_max_chars:
+                raise _rag_error(
+                    status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    "text_too_large",
+                    f"Extracted text exceeds the {settings.rag_max_chars}-character limit",
+                )
+
+    combined = "\n\n".join(parts)
+    if not combined.strip():
+        raise _rag_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "no_extractable_text",
+            "Uploaded PDF contains no extractable text",
+        )
+    if len(combined) > settings.rag_max_chars:
+        raise _rag_error(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            "text_too_large",
+            f"Extracted text exceeds the {settings.rag_max_chars}-character limit",
+        )
+    return combined
 
 
 def _extract_text(raw: bytes, media_type: str) -> str:
@@ -103,6 +188,8 @@ def _extract_text(raw: bytes, media_type: str) -> str:
             "no_extractable_text",
             "Uploaded file is empty",
         )
+    if media_type == PDF_MEDIA_TYPE:
+        return _extract_pdf_text(raw)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -553,7 +640,7 @@ async def _publish_document(
 async def upload_document(tenant: Tenant, index_name: str, upload: ParsedUpload) -> UploadResult:
     index_name = validate_index_name(index_name)
     media_type = _detect_media_type(upload.filename, upload.content_type)
-    text = _extract_text(upload.raw_bytes, media_type)
+    text = await asyncio.to_thread(_extract_text, upload.raw_bytes, media_type)
     chunks = chunk_text(text)
     content_sha256 = hashlib.sha256(upload.raw_bytes).hexdigest()
 

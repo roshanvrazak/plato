@@ -18,3 +18,4 @@ setuptools==80.9.0
 structlog==24.4.0
 redis==5.0.8
 python-multipart==0.0.12
+pypdf==5.1.0
