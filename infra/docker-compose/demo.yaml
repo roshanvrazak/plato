@@ -57,6 +57,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       LITELLM_URL: http://litellm:4000
       LITELLM_API_KEY: ${PLATO_LITELLM_KEY:?Set a local LiteLLM key before starting the demo}
+      OLLAMA_URL: http://ollama:11434
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
     ports:
       - "127.0.0.1:${PLATO_DEMO_PORT:-8000}:8000"

@@ -1,10 +1,10 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Request
 from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from . import db, llm
+from . import db, llm, rag
 from .auth import Tenant, require_tenant
-from .rate_limit import limiter
+from .rate_limit import LimitResult, limiter
 from .observability import setup_observability, log
 from decimal import Decimal
 from .budget import check_budget
@@ -19,8 +19,10 @@ async def lifespan(app: FastAPI):
     await db.init_pool()
     await limiter.init()
     llm.init_client()
+    rag.init_client()
     log.info("plato.startup")
     yield
+    await rag.close_client()
     await llm.close_client()
     await limiter.close()
     await db.close_pool()
@@ -44,6 +46,21 @@ def _estimate_input_and_output_tokens(body: dict) -> tuple[int, int]:
     return input_estimate, max_out
 
 
+def _request_limit_rejection(result: LimitResult) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(int(result.retry_after_seconds) + 1)},
+        content={
+            "error": {
+                "type": "rate_limit_exceeded",
+                "bucket": result.bucket,
+                "tokens_remaining": result.tokens_remaining,
+                "retry_after_seconds": round(result.retry_after_seconds, 2),
+            }
+        },
+    )
+
+
 async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
     """Shared pre-flight policy checks executed before contacting the upstream."""
     model = body.get("model")
@@ -54,18 +71,7 @@ async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
 
     result = await limiter.check(tenant, est_tokens)
     if not result.allowed:
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(int(result.retry_after_seconds) + 1)},
-            content={
-                "error": {
-                    "type": "rate_limit_exceeded",
-                    "bucket": result.bucket,
-                    "tokens_remaining": result.tokens_remaining,
-                    "retry_after_seconds": round(result.retry_after_seconds, 2),
-                }
-            },
-        )
+        return _request_limit_rejection(result)
 
     tc = await llm.check_token_allowance(tenant)
     if not tc.allowed:
@@ -119,3 +125,65 @@ async def chat_completions(body: dict, tenant: Tenant = Depends(require_tenant))
         return await llm.stream_chat_completion(tenant, body)
     data, headers = await llm.chat_completion(tenant, body)
     return JSONResponse(content=data, headers=headers)
+
+
+@app.post("/v1/rag/indices/{name}/documents")
+async def rag_upload_document(
+    name: str,
+    request: Request,
+    tenant: Tenant = Depends(require_tenant),
+):
+    limit_result = await limiter.check_request_only(tenant)
+    if not limit_result.allowed:
+        return _request_limit_rejection(limit_result)
+    rag.validate_index_name(name)
+    upload = await rag.parse_upload_request(request)
+    result = await rag.upload_document(tenant, name, upload)
+    return JSONResponse(
+        status_code=result.status_code,
+        content={
+            "index": result.index,
+            "document_id": result.document_id,
+            "filename": result.filename,
+            "revision": result.revision,
+            "chunk_count": result.chunk_count,
+            "outcome": result.outcome,
+        },
+    )
+
+
+@app.post("/v1/rag/indices/{name}/query")
+async def rag_query(
+    name: str,
+    request: Request,
+    tenant: Tenant = Depends(require_tenant),
+):
+    limit_result = await limiter.check_request_only(tenant)
+    if not limit_result.allowed:
+        return _request_limit_rejection(limit_result)
+    rag.validate_index_name(name)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"code": "invalid_query", "message": "Request body must be valid JSON"}},
+        )
+    q, top_k = rag.validate_query_body(body)
+    results = await rag.query_index(tenant, name, q, top_k)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "index": name,
+            "results": [
+                {
+                    "document_id": r.document_id,
+                    "filename": r.filename,
+                    "revision": r.revision,
+                    "position": r.position,
+                    "text": r.text,
+                }
+                for r in results
+            ],
+        },
+    )
