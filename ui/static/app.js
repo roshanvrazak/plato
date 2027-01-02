@@ -21,6 +21,18 @@
   ];
 
   const DEFAULT_PROMPT = 'Explain why an LLM gateway rate-limits requests.';
+  const DEMO_INDEX_NAME = 'handbook';
+  const DEFAULT_RAG_QUERY = 'What is the review window?';
+  const RAG_SAMPLES = {
+    A: {
+      text: 'onboarding-tenant-a.txt',
+      pdf: 'operations-tenant-a.pdf',
+    },
+    B: {
+      text: 'onboarding-tenant-b.txt',
+      pdf: 'operations-tenant-b.pdf',
+    },
+  };
 
   const els = {
     headerControls: document.getElementById('header-controls'),
@@ -66,6 +78,10 @@
         prompt: DEFAULT_PROMPT,
         pending: false,
         result: null,
+        ragQuery: DEFAULT_RAG_QUERY,
+        ragPending: false,
+        ragUploadResult: null,
+        ragQueryResult: null,
         latest: null,
       });
     }
@@ -101,6 +117,28 @@
   function statusSummary(result) {
     if (!result) return 'No request yet';
     if (result.pending) return 'Sending request…';
+    if (result.kind === 'rag_upload') {
+      if (result.ok) {
+        if (result.status_code === 200 && (result.outcome === 'noop' || result.outcome === 'already_indexed')) {
+          return `${result.status_code} Already indexed`;
+        }
+        if (result.outcome === 'replaced') {
+          return `${result.status_code} Document updated`;
+        }
+        return `${result.status_code} Document indexed`;
+      }
+      return `${result.status_code} Upload rejected`;
+    }
+    if (result.kind === 'rag_query') {
+      if (result.ok) {
+        const count = Array.isArray(result.results) ? result.results.length : 0;
+        return `${result.status_code} ${count} chunk${count === 1 ? '' : 's'} retrieved`;
+      }
+      if (result.status_code === 404 && result.error_code === 'index_not_found') {
+        return '404 Index not found';
+      }
+      return `${result.status_code} Search rejected`;
+    }
     if (result.ok) return `${result.status_code} JSON response`;
     return `${result.status_code} Request rejected`;
   }
@@ -137,6 +175,7 @@
     if (session.run_id && session.active_tenant) {
       const st = getViewState(session.run_id, session.active_tenant);
       st.pending = false;
+      st.ragPending = false;
     }
   }
 
@@ -223,6 +262,134 @@
       list.appendChild(makeDetailRow('Detail', res.raw_detail));
     }
     details.appendChild(list);
+    container.appendChild(details);
+  }
+
+  function renderRagUploadResult(container, st) {
+    clearNode(container);
+    if (st.ragPending && !st.ragUploadResult) {
+      container.appendChild(el('div', { role: 'status', className: 'status', textContent: 'Uploading sample…' }));
+      return;
+    }
+    const res = st.ragUploadResult;
+    if (!res) {
+      container.appendChild(
+        el('p', {
+          className: 'muted',
+          textContent: `No document uploaded for Tenant ${session.active_tenant} yet.`,
+        }),
+      );
+      return;
+    }
+
+    container.appendChild(
+      el('div', {
+        role: 'status',
+        className: `status${res.ok ? '' : ' rejected'}`,
+        textContent: statusSummary(res),
+      }),
+    );
+
+    if (res.ok) {
+      const meta = el(
+        'div',
+        { className: 'chunk-meta' },
+        el('code', { textContent: res.filename || '' }),
+        res.revision !== null && res.revision !== undefined
+          ? el('span', { className: 'meta-pill', textContent: `v${res.revision}` })
+          : null,
+        res.chunk_count !== null && res.chunk_count !== undefined
+          ? el('span', { className: 'meta-pill', textContent: `${res.chunk_count} chunk${res.chunk_count === 1 ? '' : 's'}` })
+          : null,
+      );
+      container.appendChild(meta);
+    } else {
+      container.appendChild(el('p', { className: 'result-output', textContent: res.error || 'Upload failed' }));
+    }
+
+    const details = el('details', null, el('summary', { textContent: 'Upload details' }));
+    const list = el('div', { className: 'detail-list' });
+    list.appendChild(makeDetailRow('HTTP status', String(res.status_code)));
+    if (res.index) list.appendChild(makeDetailRow('Index', res.index));
+    if (res.filename) list.appendChild(makeDetailRow('Filename', res.filename));
+    if (res.document_id) list.appendChild(makeDetailRow('Document ID', res.document_id));
+    if (res.revision !== null && res.revision !== undefined) {
+      list.appendChild(makeDetailRow('Document version', `v${res.revision}`));
+    }
+    if (res.outcome) list.appendChild(makeDetailRow('Gateway outcome', res.outcome));
+    if (res.request_id) list.appendChild(makeDetailRow('Request ID', res.request_id));
+    if (res.trace_id) list.appendChild(makeDetailRow('Trace ID', res.trace_id));
+    if (res.retry_after) list.appendChild(makeDetailRow('Retry-After', `${res.retry_after}s`));
+    if (res.error_code) list.appendChild(makeDetailRow('Error code', res.error_code));
+    if (res.error) list.appendChild(makeDetailRow('Error', res.error));
+    details.appendChild(list);
+    container.appendChild(details);
+  }
+
+  function renderRagQueryResult(container, st) {
+    clearNode(container);
+    const res = st.ragQueryResult;
+    if (!res) {
+      container.appendChild(
+        el('p', {
+          className: 'muted',
+          textContent: `Run a search to retrieve ranked chunks from Tenant ${session.active_tenant}'s ${DEMO_INDEX_NAME} index.`,
+        }),
+      );
+      return;
+    }
+
+    container.appendChild(
+      el('div', {
+        role: 'status',
+        className: `status${res.ok ? '' : ' rejected'}`,
+        textContent: statusSummary(res),
+      }),
+    );
+
+    if (!res.ok) {
+      container.appendChild(el('p', { className: 'result-output', textContent: res.error || 'Search failed' }));
+    } else if (!Array.isArray(res.results) || res.results.length === 0) {
+      container.appendChild(el('p', { className: 'muted', textContent: 'No matching chunks returned.' }));
+    } else {
+      const list = el('div', { className: 'chunk-list' });
+      res.results.forEach((chunk, index) => {
+        const header = el(
+          'div',
+          { className: 'chunk-meta' },
+          el('span', { className: 'meta-pill rank-pill', textContent: `#${index + 1}` }),
+          el('code', { textContent: chunk.filename || 'unknown' }),
+          chunk.revision !== null && chunk.revision !== undefined
+            ? el('span', { className: 'meta-pill', textContent: `v${chunk.revision}` })
+            : null,
+          chunk.position !== null && chunk.position !== undefined
+            ? el('span', { className: 'meta-pill', textContent: `chunk ${chunk.position}` })
+            : null,
+        );
+        const card = el(
+          'article',
+          { className: 'chunk-card' },
+          header,
+          el('p', { className: 'chunk-text', textContent: chunk.text || '' }),
+          chunk.document_id
+            ? el('small', { className: 'chunk-source', textContent: `Document ID: ${chunk.document_id}` })
+            : null,
+        );
+        list.appendChild(card);
+      });
+      container.appendChild(list);
+    }
+
+    const details = el('details', null, el('summary', { textContent: 'Search details' }));
+    const detailList = el('div', { className: 'detail-list' });
+    detailList.appendChild(makeDetailRow('HTTP status', String(res.status_code)));
+    detailList.appendChild(makeDetailRow('Index', res.index || DEMO_INDEX_NAME));
+    if (res.request_id) detailList.appendChild(makeDetailRow('Request ID', res.request_id));
+    if (res.trace_id) detailList.appendChild(makeDetailRow('Trace ID', res.trace_id));
+    if (res.retry_after) detailList.appendChild(makeDetailRow('Retry-After', `${res.retry_after}s`));
+    if (res.error_code) detailList.appendChild(makeDetailRow('Error code', res.error_code));
+    if (res.error) detailList.appendChild(makeDetailRow('Error', res.error));
+    details.appendChild(detailList);
     container.appendChild(details);
   }
 
@@ -376,16 +543,66 @@
         ),
       );
     } else if (activeStep === 2) {
-      els.activePanel.appendChild(
-        el(
-          'div',
-          { className: 'result' },
-          el('p', {
-            className: 'muted',
-            textContent: 'Live document upload and tenant-isolated handbook search will be connected in the next walkthrough slice.',
-          }),
-        ),
+      const sampleNames = RAG_SAMPLES[tenant] || RAG_SAMPLES.A;
+      const scopeLine = el(
+        'p',
+        { className: 'rag-scope' },
+        'Tenant ',
+        el('strong', { textContent: tenant }),
+        ' · Index ',
+        el('code', { textContent: DEMO_INDEX_NAME }),
       );
+
+      const uploadTextBtn = el('button', {
+        type: 'button',
+        id: 'rag-upload-text-btn',
+        disabled: st.ragPending,
+        textContent: `Upload sample text (${sampleNames.text})`,
+      });
+      uploadTextBtn.addEventListener('click', () => runRagUpload('text'));
+
+      const uploadPdfBtn = el('button', {
+        type: 'button',
+        id: 'rag-upload-pdf-btn',
+        disabled: st.ragPending,
+        textContent: `Upload sample PDF (${sampleNames.pdf})`,
+      });
+      uploadPdfBtn.addEventListener('click', () => runRagUpload('pdf'));
+
+      const uploadActions = el('div', { className: 'actions form-actions' }, uploadTextBtn, uploadPdfBtn);
+      const uploadResultBox = el('div', { className: 'result', id: 'rag-upload-result' });
+      renderRagUploadResult(uploadResultBox, st);
+
+      const queryLabel = el('label', { for: 'rag-query-input', textContent: 'Query' });
+      const queryArea = el('textarea', {
+        id: 'rag-query-input',
+        rows: '2',
+        value: st.ragQuery,
+      });
+      queryArea.addEventListener('input', () => {
+        st.ragQuery = queryArea.value;
+      });
+
+      const searchBtn = el('button', {
+        type: 'button',
+        id: 'rag-search-btn',
+        className: 'primary',
+        disabled: st.ragPending,
+        textContent: st.ragPending ? 'Working…' : `Search ${DEMO_INDEX_NAME}`,
+      });
+      searchBtn.addEventListener('click', () => runRagQuery());
+
+      const searchActions = el('div', { className: 'actions form-actions' }, searchBtn);
+      const queryResultBox = el('div', { className: 'result', id: 'rag-query-result' });
+      renderRagQueryResult(queryResultBox, st);
+
+      els.activePanel.appendChild(scopeLine);
+      els.activePanel.appendChild(uploadActions);
+      els.activePanel.appendChild(uploadResultBox);
+      els.activePanel.appendChild(queryLabel);
+      els.activePanel.appendChild(queryArea);
+      els.activePanel.appendChild(searchActions);
+      els.activePanel.appendChild(queryResultBox);
     } else {
       const evidenceBox = el('div', { className: 'result' });
       renderEvidenceItems(evidenceBox, tenant, runId, st);
@@ -600,6 +817,194 @@
       }
       if (myGeneration === activeGeneration && session.run_id === runId && session.active_tenant === tenant) {
         st.pending = false;
+        render();
+      }
+    }
+  }
+
+  async function runRagUpload(sampleKind) {
+    if (!session.authenticated) return;
+    const tenant = session.active_tenant;
+    const runId = session.run_id;
+    const st = getViewState(runId, tenant);
+
+    cancelInFlightDisplay();
+    const myGeneration = activeGeneration;
+    const controller = new AbortController();
+    activeAbortController = controller;
+    st.ragPending = true;
+    render();
+
+    try {
+      const resp = await fetch('/api/rag/upload', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ tenant, run_id: runId, sample_kind: sampleKind }),
+      });
+      const data = await readJsonSafe(resp);
+      if (myGeneration !== activeGeneration || session.run_id !== runId || session.active_tenant !== tenant) {
+        return;
+      }
+      if (resp.status === 401) {
+        await refreshSession();
+        return;
+      }
+      const record = data && typeof data.ok === 'boolean'
+        ? { ...data, kind: 'rag_upload' }
+        : {
+            kind: 'rag_upload',
+            ok: false,
+            status_code: resp.status,
+            tenant,
+            run_id: runId,
+            index: DEMO_INDEX_NAME,
+            filename: (RAG_SAMPLES[tenant] || RAG_SAMPLES.A)[sampleKind],
+            document_id: null,
+            revision: null,
+            chunk_count: null,
+            outcome: null,
+            request_id: null,
+            trace_id: null,
+            retry_after: resp.headers.get('retry-after'),
+            error: (data && data.detail) || `Upload failed (HTTP ${resp.status})`,
+            error_code: null,
+          };
+      st.ragUploadResult = record;
+      st.latest = record;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (myGeneration !== activeGeneration || session.run_id !== runId || session.active_tenant !== tenant) {
+        return;
+      }
+      const errRecord = {
+        kind: 'rag_upload',
+        ok: false,
+        status_code: 0,
+        tenant,
+        run_id: runId,
+        index: DEMO_INDEX_NAME,
+        filename: (RAG_SAMPLES[tenant] || RAG_SAMPLES.A)[sampleKind],
+        document_id: null,
+        revision: null,
+        chunk_count: null,
+        outcome: null,
+        request_id: null,
+        trace_id: null,
+        retry_after: null,
+        error: 'Network error while contacting the UI service.',
+        error_code: null,
+      };
+      st.ragUploadResult = errRecord;
+      st.latest = errRecord;
+    } finally {
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+      }
+      if (myGeneration === activeGeneration && session.run_id === runId && session.active_tenant === tenant) {
+        st.ragPending = false;
+        render();
+      }
+    }
+  }
+
+  async function runRagQuery() {
+    if (!session.authenticated) return;
+    const tenant = session.active_tenant;
+    const runId = session.run_id;
+    const st = getViewState(runId, tenant);
+    const query = (st.ragQuery || '').trim();
+    if (!query) {
+      st.ragQueryResult = {
+        kind: 'rag_query',
+        ok: false,
+        status_code: 422,
+        tenant,
+        run_id: runId,
+        index: DEMO_INDEX_NAME,
+        query: '',
+        results: [],
+        request_id: null,
+        trace_id: null,
+        retry_after: null,
+        error: 'Query must not be empty',
+        error_code: 'invalid_query',
+      };
+      render();
+      return;
+    }
+
+    cancelInFlightDisplay();
+    const myGeneration = activeGeneration;
+    const controller = new AbortController();
+    activeAbortController = controller;
+    st.ragPending = true;
+    render();
+
+    try {
+      const resp = await fetch('/api/rag/query', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ tenant, run_id: runId, query, top_k: 5 }),
+      });
+      const data = await readJsonSafe(resp);
+      if (myGeneration !== activeGeneration || session.run_id !== runId || session.active_tenant !== tenant) {
+        return;
+      }
+      if (resp.status === 401) {
+        await refreshSession();
+        return;
+      }
+      const record = data && typeof data.ok === 'boolean'
+        ? { ...data, kind: 'rag_query' }
+        : {
+            kind: 'rag_query',
+            ok: false,
+            status_code: resp.status,
+            tenant,
+            run_id: runId,
+            index: DEMO_INDEX_NAME,
+            query,
+            results: [],
+            request_id: null,
+            trace_id: null,
+            retry_after: resp.headers.get('retry-after'),
+            error: (data && data.detail) || `Search failed (HTTP ${resp.status})`,
+            error_code: null,
+          };
+      st.ragQueryResult = record;
+      st.latest = record;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (myGeneration !== activeGeneration || session.run_id !== runId || session.active_tenant !== tenant) {
+        return;
+      }
+      const errRecord = {
+        kind: 'rag_query',
+        ok: false,
+        status_code: 0,
+        tenant,
+        run_id: runId,
+        index: DEMO_INDEX_NAME,
+        query,
+        results: [],
+        request_id: null,
+        trace_id: null,
+        retry_after: null,
+        error: 'Network error while contacting the UI service.',
+        error_code: null,
+      };
+      st.ragQueryResult = errRecord;
+      st.latest = errRecord;
+    } finally {
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+      }
+      if (myGeneration === activeGeneration && session.run_id === runId && session.active_tenant === tenant) {
+        st.ragPending = false;
         render();
       }
     }
