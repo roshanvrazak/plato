@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Literal
+
+TenantRole = Literal["A", "B"]
+
+
+@dataclass(frozen=True)
+class TenantChatPreset:
+    model: str
+    default_max_tokens: int
+    simulated_price: bool
+
+
+TENANT_CHAT_PRESETS: dict[TenantRole, TenantChatPreset] = {
+    "A": TenantChatPreset(
+        model="local-llama3",
+        default_max_tokens=128,
+        simulated_price=False,
+    ),
+    "B": TenantChatPreset(
+        model="local-llama3-simulated",
+        default_max_tokens=64,
+        simulated_price=True,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class TenantCreds:
+    role: TenantRole
+    api_key: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ActiveOp:
+    op_id: str
+    kind: str
+    tenant: TenantRole
+    run_id: str
+    started_at: float
+
+
+@dataclass
+class PresenterSession:
+    session_id: str
+    token_hash: str = field(repr=False)
+    created_at: float
+    last_seen: float
+    tenants: dict[TenantRole, TenantCreds]
+    active_tenant: TenantRole = "A"
+    run_id: str = "run-1"
+    run_number: int = 1
+    active_ops: dict[str, ActiveOp] = field(default_factory=dict)
+    reset_in_progress: bool = False
+
+
+class InvalidPassphraseError(Exception):
+    pass
+
+
+class UnauthenticatedError(Exception):
+    pass
+
+
+class SessionLockedError(Exception):
+    pass
+
+
+class SessionBusyError(Exception):
+    pass
+
+
+class StaleRunError(Exception):
+    pass
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def public_tenant_profiles() -> dict[str, dict[str, object]]:
+    return {
+        role: {
+            "model": preset.model,
+            "default_max_tokens": preset.default_max_tokens,
+            "simulated_price": preset.simulated_price,
+        }
+        for role, preset in TENANT_CHAT_PRESETS.items()
+    }
+
+
+class SessionManager:
+    def __init__(
+        self,
+        *,
+        passphrase: str,
+        tenant_a_key: str,
+        tenant_b_key: str,
+        idle_timeout_seconds: int = 3600,
+        provision_token: str | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._passphrase_bytes = passphrase.encode("utf-8")
+        self._initial_keys: dict[TenantRole, str] = {
+            "A": tenant_a_key,
+            "B": tenant_b_key,
+        }
+        self._provision_token = provision_token
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._clock = clock
+        self._session: PresenterSession | None = None
+
+    def _expire_if_idle(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        if self._clock() - session.last_seen >= self._idle_timeout_seconds:
+            self._session = None
+
+    def _matches_active_token(self, token: str | None) -> bool:
+        if not token or self._session is None:
+            return False
+        return hmac.compare_digest(hash_token(token), self._session.token_hash)
+
+    def verify_passphrase(self, candidate: str) -> bool:
+        return hmac.compare_digest(candidate.encode("utf-8"), self._passphrase_bytes)
+
+    def login(
+        self,
+        passphrase: str,
+        *,
+        existing_token: str | None = None,
+    ) -> tuple[PresenterSession, str]:
+        if not self.verify_passphrase(passphrase):
+            raise InvalidPassphraseError("Invalid presenter passphrase")
+
+        self._expire_if_idle()
+        now = self._clock()
+
+        if self._session is not None:
+            if self._matches_active_token(existing_token):
+                new_token = secrets.token_urlsafe(32)
+                self._session.token_hash = hash_token(new_token)
+                self._session.last_seen = now
+                return self._session, new_token
+            raise SessionLockedError("Another presenter session is already active")
+
+        raw_token = secrets.token_urlsafe(32)
+        session = PresenterSession(
+            session_id=str(uuid.uuid4()),
+            token_hash=hash_token(raw_token),
+            created_at=now,
+            last_seen=now,
+            tenants={
+                "A": TenantCreds(role="A", api_key=self._initial_keys["A"]),
+                "B": TenantCreds(role="B", api_key=self._initial_keys["B"]),
+            },
+        )
+        self._session = session
+        return session, raw_token
+
+    def require_session(
+        self,
+        token: str | None,
+        *,
+        conflict_on_wrong_token: bool = True,
+    ) -> PresenterSession:
+        self._expire_if_idle()
+        if self._session is None:
+            raise UnauthenticatedError("Presenter sign-in required")
+        if not token:
+            raise UnauthenticatedError("Presenter sign-in required")
+        if not self._matches_active_token(token):
+            if conflict_on_wrong_token:
+                raise SessionLockedError("Another presenter session is currently active")
+            raise UnauthenticatedError("Invalid presenter session")
+        self._session.last_seen = self._clock()
+        return self._session
+
+    def logout(self, token: str | None) -> None:
+        self.require_session(token, conflict_on_wrong_token=False)
+        self._session = None
+
+    def set_tenant(self, token: str | None, tenant: TenantRole) -> PresenterSession:
+        session = self.require_session(token)
+        session.active_tenant = tenant
+        return session
+
+    def start_operation(
+        self,
+        session: PresenterSession,
+        *,
+        kind: str,
+        tenant: TenantRole,
+        run_id: str,
+    ) -> ActiveOp:
+        if session.reset_in_progress:
+            raise SessionBusyError("A fresh run is currently being prepared")
+        if run_id != session.run_id:
+            raise StaleRunError("Stale demo run. Refresh the workspace to continue.")
+        op = ActiveOp(
+            op_id=str(uuid.uuid4()),
+            kind=kind,
+            tenant=tenant,
+            run_id=run_id,
+            started_at=self._clock(),
+        )
+        session.active_ops[op.op_id] = op
+        return op
+
+    def finish_operation(self, session: PresenterSession, op_id: str) -> None:
+        session.active_ops.pop(op_id, None)
+
+    def public_state(
+        self,
+        token: str | None,
+        *,
+        telemetry_links: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        self._expire_if_idle()
+        if self._session is not None and self._matches_active_token(token):
+            s = self._session
+            return {
+                "authenticated": True,
+                "session_locked": False,
+                "active_tenant": s.active_tenant,
+                "run_id": s.run_id,
+                "run_number": s.run_number,
+                "busy": bool(s.active_ops) or s.reset_in_progress,
+                "telemetry_links": dict(telemetry_links or {}),
+                "tenant_profiles": public_tenant_profiles(),
+            }
+        return {
+            "authenticated": False,
+            "session_locked": self._session is not None,
+            "active_tenant": None,
+            "run_id": None,
+            "run_number": None,
+            "busy": False,
+            "telemetry_links": {},
+            "tenant_profiles": public_tenant_profiles(),
+        }
+
+    def known_secrets(self) -> list[str]:
+        values: list[str] = list(self._initial_keys.values())
+        values.append(self._passphrase_bytes.decode("utf-8", errors="ignore"))
+        if self._provision_token:
+            values.append(self._provision_token)
+        if self._session is not None:
+            for creds in self._session.tenants.values():
+                values.append(creds.api_key)
+        return [v for v in values if v]
+
+    def redact(self, text: str | None, extra: Iterable[str] = ()) -> str | None:
+        if text is None:
+            return None
+        redacted = text
+        for secret in (*self.known_secrets(), *extra):
+            if secret and secret in redacted:
+                redacted = redacted.replace(secret, "[REDACTED]")
+        return redacted
