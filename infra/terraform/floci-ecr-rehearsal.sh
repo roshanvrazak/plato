@@ -2,12 +2,16 @@
 set -euo pipefail
 
 rehearse_eks=false
-if [[ ${1:-} == --eks ]]; then
+rehearse_app=false
+if [[ ${1:-} == --eks || ${1:-} == --app ]]; then
   rehearse_eks=true
+  if [[ $1 == --app ]]; then
+    rehearse_app=true
+  fi
   shift
 fi
 if [[ $# != 2 ]]; then
-  echo "Usage: $0 [--eks] <local-gateway-image> <local-ui-image>" >&2
+  echo "Usage: $0 [--eks | --app] <local-gateway-image> <local-ui-image>" >&2
   exit 2
 fi
 
@@ -26,6 +30,7 @@ docker=(env -i PATH="$PATH" HOME="$scratch/home"
 
 cleanup() {
   local status=$?
+  local vpc_network
   if [[ -n $container ]]; then
     if ((status != 0)); then
       if [[ $rehearse_eks == true ]] && "${docker[@]}" inspect "$node" >/dev/null 2>&1; then
@@ -40,6 +45,11 @@ cleanup() {
     if [[ $rehearse_eks == true ]]; then
       "${docker[@]}" rm -fv "$node" >/dev/null 2>&1 || true
       "${docker[@]}" volume rm "$node" >/dev/null 2>&1 || true
+      while IFS= read -r vpc_network; do
+        if [[ $vpc_network == "floci-aws-$namespace-vpc-"* ]]; then
+          "${docker[@]}" network rm "$vpc_network" >/dev/null || true
+        fi
+      done < <("${docker[@]}" network ls --filter "name=floci-aws-$namespace-vpc-" --format '{{.Name}}')
     fi
     "${docker[@]}" rm -fv "floci-aws-$namespace-ecr-registry" >/dev/null 2>&1 || true
     "${docker[@]}" volume rm "floci-aws-$namespace-ecr-registry-data" >/dev/null 2>&1 || true
@@ -130,5 +140,10 @@ if [[ $rehearse_eks == true ]]; then
   "${docker[@]}" exec "$node" kubectl wait -n plato-pull-check --for=condition=complete \
     job/plato-pull-check-gateway job/plato-pull-check-ui --timeout=90s
   "${docker[@]}" exec "$node" kubectl get jobs -n plato-pull-check
+  if [[ $rehearse_app == true ]]; then
+    bash "$root/floci-app-smoke.sh" "$scratch" "$namespace" "$node" \
+      "${published[plato-gateway]}" "${published[plato-ui]}"
+  fi
 fi
 "${tf[@]}" plan -input=false -detailed-exitcode "${variables[@]}"
+"${tf[@]}" destroy -input=false -auto-approve "${variables[@]}"

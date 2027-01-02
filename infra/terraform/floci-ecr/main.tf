@@ -43,6 +43,7 @@ resource "aws_ecr_repository" "plato" {
 
   name                 = each.key
   image_tag_mutability = "IMMUTABLE"
+  force_delete         = true
 }
 
 resource "aws_vpc" "rehearsal" {
@@ -88,6 +89,7 @@ resource "aws_eks_cluster" "plato" {
 
   timeouts {
     create = "5m"
+    delete = "3m"
   }
 
   depends_on = [aws_ecr_repository.plato, aws_iam_role_policy_attachment.eks]

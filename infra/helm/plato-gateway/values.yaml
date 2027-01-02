@@ -3,6 +3,7 @@ replicaCount: 1
 image:
   repository: plato-gateway
   tag: dev
+  digest: ""
   pullPolicy: IfNotPresent
 
 serviceAccount:
@@ -53,3 +54,9 @@ networkPolicy:
   enabled: false
 
 env: []  # List of {name, value} or {name, valueFrom: {...}}
+existingSecret: ""
+
+ui:
+  enabled: false
+  image: ""
+  existingSecret: ""
