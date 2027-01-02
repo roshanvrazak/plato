@@ -4,6 +4,7 @@ import asyncio
 import codecs
 from decimal import Decimal, InvalidOperation
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from .session import (
 from .settings import Settings, normalize_origin
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
 
 CSP_HEADER = (
     "default-src 'self'; "
@@ -75,7 +77,7 @@ class RagQueryRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     tenant: TenantRole
     run_id: str
-    query: str = Field(min_length=1, max_length=2000)
+    query: str = Field(min_length=1, max_length=1000)
     top_k: int = Field(default=5, ge=1, le=10)
 
 
@@ -540,6 +542,12 @@ def create_app(
         if not prompt:
             return JSONResponse(status_code=422, content={"detail": "Prompt must not be empty"})
 
+        if body.tenant != session.active_tenant:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": f"Active tenant is {session.active_tenant}, not {body.tenant}."},
+            )
+
         try:
             op = sessions.start_operation(
                 session,
@@ -586,8 +594,9 @@ def create_app(
             sessions.finish_operation(session, op.op_id)
 
         headers: dict[str, str] = {}
-        if gw_resp.retry_after:
-            headers["Retry-After"] = gw_resp.retry_after
+        safe_retry_after = sessions.redact(gw_resp.retry_after)
+        if safe_retry_after:
+            headers["Retry-After"] = safe_retry_after
 
         if gw_resp.status_code >= 400:
             err_summary, raw_detail = _extract_error_summary(gw_resp)
@@ -601,7 +610,7 @@ def create_app(
                     "run_id": op.run_id,
                     "request_id": sessions.redact(gw_resp.request_id),
                     "trace_id": sessions.redact(gw_resp.trace_id),
-                    "retry_after": sessions.redact(gw_resp.retry_after),
+                    "retry_after": safe_retry_after,
                     "model": preset.model,
                     "simulated_price": preset.simulated_price,
                     "content": None,
@@ -621,7 +630,7 @@ def create_app(
                 "run_id": op.run_id,
                 "request_id": sessions.redact(gw_resp.request_id),
                 "trace_id": sessions.redact(gw_resp.trace_id),
-                "retry_after": sessions.redact(gw_resp.retry_after),
+                "retry_after": safe_retry_after,
                 "model": preset.model,
                 "simulated_price": preset.simulated_price,
                 "content": sessions.redact(content),
@@ -831,25 +840,45 @@ def create_app(
             line_buffer = ""
             chunk_iter = gw_response.aiter_bytes().__aiter__()
             cancel_waiter = asyncio.create_task(cancel_event.wait())
+            stream_failed = False
+
+            async def _wait_for_disconnect() -> None:
+                while not cancel_event.is_set():
+                    try:
+                        if await request.is_disconnected():
+                            return
+                    except Exception:
+                        return
+                    await asyncio.sleep(0.1)
+
+            disconnect_waiter = asyncio.create_task(_wait_for_disconnect())
             next_task: asyncio.Task[bytes] | None = None
             try:
-                while not cancel_event.is_set():
+                while not cancel_event.is_set() and not disconnect_waiter.done():
                     if await request.is_disconnected():
                         break
                     next_task = asyncio.create_task(chunk_iter.__anext__())
                     done, pending = await asyncio.wait(
-                        {next_task, cancel_waiter},
+                        {next_task, cancel_waiter, disconnect_waiter},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
-                    if cancel_waiter in done or cancel_event.is_set():
+                    if cancel_waiter in done or cancel_event.is_set() or disconnect_waiter in done:
                         if next_task in pending:
                             next_task.cancel()
-                            await asyncio.gather(next_task, return_exceptions=True)
+                        await asyncio.gather(next_task, return_exceptions=True)
+                        next_task = None
                         break
 
                     try:
                         raw_chunk = next_task.result()
                     except StopAsyncIteration:
+                        break
+                    except httpx.HTTPError as exc:
+                        stream_failed = True
+                        logger.warning(
+                            "Upstream chat stream error: %s",
+                            sessions.redact(str(exc)),
+                        )
                         break
                     finally:
                         next_task = None
@@ -865,21 +894,32 @@ def create_app(
                         out = "\n".join(sessions.redact(line) or "" for line in lines) + "\n"
                         yield out.encode("utf-8")
 
-                if not cancel_event.is_set() and not await request.is_disconnected():
+                if (
+                    not stream_failed
+                    and not cancel_event.is_set()
+                    and not disconnect_waiter.done()
+                    and not await request.is_disconnected()
+                ):
                     tail = decoder.decode(b"", final=True)
                     remainder = line_buffer + tail
                     if remainder:
                         yield (sessions.redact(remainder) or "").encode("utf-8")
             except (GeneratorExit, asyncio.CancelledError):
                 raise
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Upstream chat stream error: %s",
+                    sessions.redact(str(exc)),
+                )
             finally:
                 with anyio.CancelScope(shield=True):
                     if next_task is not None and not next_task.done():
                         next_task.cancel()
                         await asyncio.gather(next_task, return_exceptions=True)
-                    if not cancel_waiter.done():
-                        cancel_waiter.cancel()
-                        await asyncio.gather(cancel_waiter, return_exceptions=True)
+                    for waiter in (cancel_waiter, disconnect_waiter):
+                        if not waiter.done():
+                            waiter.cancel()
+                            await asyncio.gather(waiter, return_exceptions=True)
                     try:
                         await gw_response.aclose()
                     except Exception:
@@ -1114,8 +1154,9 @@ def create_app(
             sessions.finish_operation(session, op.op_id)
 
         headers: dict[str, str] = {}
-        if gw_resp.retry_after:
-            headers["Retry-After"] = gw_resp.retry_after
+        safe_retry_after = sessions.redact(gw_resp.retry_after)
+        if safe_retry_after:
+            headers["Retry-After"] = safe_retry_after
 
         if gw_resp.status_code >= 400:
             err_summary, _ = _extract_error_summary(gw_resp)
@@ -1136,7 +1177,7 @@ def create_app(
                     "outcome": None,
                     "request_id": sessions.redact(gw_resp.request_id),
                     "trace_id": sessions.redact(gw_resp.trace_id),
-                    "retry_after": sessions.redact(gw_resp.retry_after),
+                    "retry_after": safe_retry_after,
                     "error": sessions.redact(err_summary),
                     "error_code": sessions.redact(err_code),
                 },
@@ -1162,7 +1203,7 @@ def create_app(
                 "outcome": sessions.redact(str(outcome)) if outcome is not None else None,
                 "request_id": sessions.redact(gw_resp.request_id),
                 "trace_id": sessions.redact(gw_resp.trace_id),
-                "retry_after": sessions.redact(gw_resp.retry_after),
+                "retry_after": safe_retry_after,
                 "error": None,
                 "error_code": None,
             },
@@ -1238,8 +1279,9 @@ def create_app(
             sessions.finish_operation(session, op.op_id)
 
         headers: dict[str, str] = {}
-        if gw_resp.retry_after:
-            headers["Retry-After"] = gw_resp.retry_after
+        safe_retry_after = sessions.redact(gw_resp.retry_after)
+        if safe_retry_after:
+            headers["Retry-After"] = safe_retry_after
 
         if gw_resp.status_code >= 400:
             err_summary, _ = _extract_error_summary(gw_resp)
@@ -1262,7 +1304,7 @@ def create_app(
                     "results": [],
                     "request_id": sessions.redact(gw_resp.request_id),
                     "trace_id": sessions.redact(gw_resp.trace_id),
-                    "retry_after": sessions.redact(gw_resp.retry_after),
+                    "retry_after": safe_retry_after,
                     "error": sessions.redact(err_summary),
                     "error_code": sessions.redact(err_code),
                 },
@@ -1298,7 +1340,7 @@ def create_app(
                 "results": safe_results,
                 "request_id": sessions.redact(gw_resp.request_id),
                 "trace_id": sessions.redact(gw_resp.trace_id),
-                "retry_after": sessions.redact(gw_resp.retry_after),
+                "retry_after": safe_retry_after,
                 "error": None,
                 "error_code": None,
             },

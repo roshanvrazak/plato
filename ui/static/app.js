@@ -1210,7 +1210,6 @@
 
   async function handleTenantSwitch(nextTenant) {
     if (!session.authenticated || nextTenant === session.active_tenant || isResetActive()) return;
-    cancelInFlightDisplay();
     try {
       const resp = await fetch('/api/tenant', {
         method: 'POST',
@@ -1593,10 +1592,10 @@
 
       st.result = {
         ...st.result,
-        ok: true,
+        ok: sawDone,
         pending: false,
         streaming: false,
-        stopped: false,
+        stopped: !sawDone,
       };
       st.latest = st.result;
     } catch (err) {

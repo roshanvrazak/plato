@@ -18,6 +18,10 @@ services:
 
   grafana:
     ports: !reset []
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
 
   ui:
     build: ../../ui

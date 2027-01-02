@@ -424,6 +424,79 @@ def test_stream_logout_cancels_active_stream(live_stream_ui_server, fake_gateway
             assert script.chunks_sent == 1
 
 
+def test_stream_handles_midstream_http_error_and_releases_active_ops(fake_gateway):
+    from fastapi.testclient import TestClient
+
+    class _FailingStreamResponse:
+        status_code = 200
+
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def aiter_bytes(self):
+            yield _sse_delta("First chunk ")
+            raise httpx.ReadError(f"upstream reset for {KEY_A}")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    app = create_app(_make_settings(fake_gateway.url))
+    failing_resp = _FailingStreamResponse()
+
+    async def _fake_open_chat_stream(*, api_key: str, body: dict):
+        return failing_resp, "req-mid-err", "trace-mid-err", None
+
+    with TestClient(app) as client:
+        app.state.gateway.open_chat_stream = _fake_open_chat_stream
+        run_id = client.post("/api/login", json={"passphrase": PASSPHRASE}).json()["run_id"]
+        resp = client.post(
+            "/api/chat/stream",
+            json={"tenant": "A", "run_id": run_id, "prompt": "Trigger read error"},
+        )
+        assert resp.status_code == 200
+        assert "First chunk " in resp.text
+        _assert_no_secrets(resp.text)
+        assert failing_resp.closed is True
+        assert client.get("/api/session").json()["busy"] is False
+
+
+def test_stream_client_disconnect_while_upstream_silent_cancels_promptly(live_stream_ui_server, fake_gateway):
+    gate_chunk_2 = threading.Event()
+    script = StreamScript(
+        chunks=[
+            (_sse_delta("Silent after this"), None),
+            (_sse_delta("Never arrives"), gate_chunk_2),
+            (_sse_done(), None),
+        ],
+    )
+    fake_gateway.state.next_stream = script
+
+    with httpx.Client(base_url=live_stream_ui_server, timeout=10.0) as client:
+        run_id = client.post("/api/login", json={"passphrase": PASSPHRASE}).json()["run_id"]
+        with client.stream(
+            "POST",
+            "/api/chat/stream",
+            json={"tenant": "A", "run_id": run_id, "prompt": "Silent upstream test"},
+        ) as resp:
+            assert resp.status_code == 200
+            first = next(line for line in resp.iter_lines() if line.startswith("data:"))
+            assert "Silent after this" in first
+            # Pause so server enters chunk_iter.__anext__() and blocks on silent upstream.
+            time.sleep(0.25)
+
+        # Must cancel well before StreamScript's 10s gate timeout.
+        assert script.closed.wait(timeout=2.0), "Upstream stream was not cancelled promptly while silent"
+        assert script.aborted is True
+        assert script.chunks_sent == 1
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if client.get("/api/session").json()["busy"] is False:
+                break
+            time.sleep(0.02)
+        assert client.get("/api/session").json()["busy"] is False
+
+
 def _assert_browser_no_secrets(page) -> None:
     html = page.evaluate("() => document.documentElement.outerHTML")
     local_dump = page.evaluate("() => JSON.stringify(Object.entries(window.localStorage))")

@@ -608,6 +608,34 @@ def test_rag_api_gateway_unreachable_returns_502():
         assert q.json()["error"] == "Gateway unavailable"
 
 
+def test_rag_upload_and_query_redact_retry_after_header(fake_rag_gateway):
+    app = create_app(_make_settings(fake_rag_gateway.url))
+    with TestClient(app) as client:
+        run_id = client.post("/api/login", json={"passphrase": PASSPHRASE}).json()["run_id"]
+
+        fake_rag_gateway.next_override = (
+            429,
+            {"Retry-After": f"wait-{KEY_A}"},
+            {"error": {"type": "rate_limit_exceeded", "message": "Slow down"}},
+        )
+        up = client.post("/api/rag/upload", json={"tenant": "A", "run_id": run_id, "sample_kind": "text"})
+        assert up.status_code == 429
+        _assert_no_secrets(up.headers.get("retry-after", ""))
+        _assert_no_secrets(up.text)
+        assert "[REDACTED]" in up.headers.get("retry-after", "")
+
+        fake_rag_gateway.next_override = (
+            429,
+            {"Retry-After": f"wait-{PROVISION_TOKEN}"},
+            {"error": {"type": "rate_limit_exceeded", "message": "Slow down"}},
+        )
+        q = client.post("/api/rag/query", json={"tenant": "A", "run_id": run_id, "query": DEFAULT_RAG_QUERY})
+        assert q.status_code == 429
+        _assert_no_secrets(q.headers.get("retry-after", ""))
+        _assert_no_secrets(q.text)
+        assert "[REDACTED]" in q.headers.get("retry-after", "")
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))

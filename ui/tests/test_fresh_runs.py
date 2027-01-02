@@ -310,6 +310,7 @@ def test_fresh_run_swaps_pair_atomically_and_rejects_old_run(prov_gateway: Provi
 
         # New run-2 requests use the NEWLY provisioned keys.
         new_a = client.post("/api/chat", json={"tenant": "A", "run_id": "run-2", "prompt": "New A"})
+        assert client.post("/api/tenant", json={"tenant": "B"}).status_code == 200
         new_b = client.post("/api/chat", json={"tenant": "B", "run_id": "run-2", "prompt": "New B"})
         assert new_a.status_code == 200
         assert new_b.status_code == 200
@@ -348,12 +349,13 @@ def test_fresh_run_partial_failure_keeps_previous_run_and_permits_retry(prov_gat
         assert st["busy"] is False
         assert st["reset_in_progress"] is False
 
-        still_a = client.post("/api/chat", json={"tenant": "A", "run_id": "run-1", "prompt": "Still A"})
         still_b = client.post("/api/chat", json={"tenant": "B", "run_id": "run-1", "prompt": "Still B"})
+        assert client.post("/api/tenant", json={"tenant": "A"}).status_code == 200
+        still_a = client.post("/api/chat", json={"tenant": "A", "run_id": "run-1", "prompt": "Still A"})
         assert still_a.status_code == 200
         assert still_b.status_code == 200
-        assert prov_gateway.chat_calls[-2]["api_key"] == KEY_A
-        assert prov_gateway.chat_calls[-1]["api_key"] == KEY_B
+        assert prov_gateway.chat_calls[-2]["api_key"] == KEY_B
+        assert prov_gateway.chat_calls[-1]["api_key"] == KEY_A
 
         # Retry succeeds and activates a fresh pair distinct from the aborted Tenant A key.
         retried = client.post("/api/runs/fresh")

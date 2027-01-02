@@ -181,6 +181,7 @@ def test_chat_maps_tenants_to_distinct_keys_models_and_ignores_overrides(fake_ga
         assert body_a["trace_id"] == "0123456789abcdef0123456789abcd0A"
         assert "Fake reply for tenant A using local-llama3" in body_a["content"]
 
+        assert client.post("/api/tenant", json={"tenant": "B"}).status_code == 200
         res_b = client.post(
             "/api/chat",
             json={"tenant": "B", "run_id": run_id, "prompt": "Explain budgets"},
@@ -208,11 +209,18 @@ def test_chat_maps_tenants_to_distinct_keys_models_and_ignores_overrides(fake_ga
         assert reqs[1].body["max_tokens"] == 64
         assert reqs[1].body["stream"] is False
 
-        # Rejects stale run_id, invalid tenant, and blank prompt without calling gateway.
+        # Rejects non-active tenant, stale run_id, invalid tenant, and blank prompt without calling gateway.
         assert (
             client.post(
                 "/api/chat",
-                json={"tenant": "A", "run_id": "run-old", "prompt": "Hello"},
+                json={"tenant": "A", "run_id": run_id, "prompt": "Wrong active tenant"},
+            ).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                "/api/chat",
+                json={"tenant": "B", "run_id": "run-old", "prompt": "Hello"},
             ).status_code
             == 409
         )
@@ -226,7 +234,7 @@ def test_chat_maps_tenants_to_distinct_keys_models_and_ignores_overrides(fake_ga
         assert (
             client.post(
                 "/api/chat",
-                json={"tenant": "A", "run_id": run_id, "prompt": "   "},
+                json={"tenant": "B", "run_id": run_id, "prompt": "   "},
             ).status_code
             == 422
         )
@@ -268,6 +276,7 @@ def test_chat_preserves_upstream_error_retry_after_and_redacts_secrets(fake_gate
         assert "[REDACTED]" in data["raw_detail"]
 
         # Even if upstream echoes secret in a 200 completion, redact it.
+        assert client.post("/api/tenant", json={"tenant": "B"}).status_code == 200
         fake_gateway.state.next_status = 200
         fake_gateway.state.next_body = {
             "choices": [{"message": {"content": f"Oops {KEY_B} {PASSPHRASE}"}}]
@@ -279,6 +288,50 @@ def test_chat_preserves_upstream_error_retry_after_and_redacts_secrets(fake_gate
         assert ok.status_code == 200
         assert_no_secrets(ok.text)
         assert "[REDACTED]" in ok.json()["content"]
+
+
+def test_chat_rejects_non_active_tenant_with_409(fake_gateway):
+    app = create_app(make_settings(fake_gateway.url))
+    with TestClient(app) as client:
+        run_id = client.post("/api/login", json={"passphrase": PASSPHRASE}).json()["run_id"]
+        resp = client.post(
+            "/api/chat",
+            json={"tenant": "B", "run_id": run_id, "prompt": "Wrong tenant"},
+        )
+        assert resp.status_code == 409
+        assert len(fake_gateway.state.requests) == 0
+
+
+def test_chat_redacts_retry_after_header(fake_gateway):
+    app = create_app(make_settings(fake_gateway.url))
+    with TestClient(app) as client:
+        run_id = client.post("/api/login", json={"passphrase": PASSPHRASE}).json()["run_id"]
+        fake_gateway.state.next_status = 429
+        fake_gateway.state.next_headers = {"Retry-After": f"wait-{KEY_A}"}
+        fake_gateway.state.next_body = {"error": {"type": "rate_limit_exceeded"}}
+        resp = client.post(
+            "/api/chat",
+            json={"tenant": "A", "run_id": run_id, "prompt": "Rate limited"},
+        )
+        assert resp.status_code == 429
+        assert_no_secrets(resp.headers.get("retry-after", ""))
+        assert_no_secrets(resp.text)
+        assert "[REDACTED]" in resp.headers.get("retry-after", "")
+
+
+def test_redact_handles_overlapping_secrets_longest_first():
+    from ui.session import SessionManager
+
+    mgr = SessionManager(
+        passphrase="short",
+        tenant_a_key="abc",
+        tenant_b_key="abcdef",
+        provision_token="abcdefghi",
+    )
+    assert mgr.redact("prefix abcdefghi abcdef abc suffix") == "prefix [REDACTED] [REDACTED] [REDACTED] suffix"
+    assert mgr.known_secrets()[0] == "abcdefghi"
+    # Also ensure overlapping extra secret longer than a known secret is redacted completely.
+    assert mgr.redact("val=abc-extra-tail", extra=("abc-extra-tail",)) == "val=[REDACTED]"
 
 
 def test_security_headers_and_same_origin_protection(fake_gateway):

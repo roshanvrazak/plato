@@ -351,13 +351,18 @@ class SessionManager:
             if self._session is not None:
                 for creds in self._session.tenants.values():
                     values.append(creds.api_key)
-            return [v for v in values if v]
+            return sorted({v for v in values if v}, key=len, reverse=True)
 
     def redact(self, text: str | None, extra: Iterable[str] = ()) -> str | None:
         if text is None:
             return None
         redacted = text
-        for secret in (*self.known_secrets(), *extra):
-            if secret and secret in redacted:
+        secrets_to_redact = sorted(
+            {s for s in (*self.known_secrets(), *extra) if s},
+            key=len,
+            reverse=True,
+        )
+        for secret in secrets_to_redact:
+            if secret in redacted:
                 redacted = redacted.replace(secret, "[REDACTED]")
         return redacted
