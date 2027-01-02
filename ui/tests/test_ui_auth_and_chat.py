@@ -385,5 +385,3 @@ def test_static_assets_serve_cleanly_without_secrets_or_prototype_chrome(fake_ga
             assert "Sample data only" not in r.text
             assert "fixture-banner" not in r.text
             assert "default-src 'self'" in r.headers["content-security-policy"]
-
-

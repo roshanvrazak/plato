@@ -679,5 +679,3 @@ def test_browser_prestream_429_preserves_status_details_and_retry_after(live_str
             assert not unexpected, f"Unexpected console/page errors: {unexpected}"
         finally:
             browser.close()
-
-
