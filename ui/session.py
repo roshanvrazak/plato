@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -45,6 +46,11 @@ class ActiveOp:
     tenant: TenantRole
     run_id: str
     started_at: float
+    cancel_event: asyncio.Event | None = field(default=None, repr=False, compare=False)
+
+    def cancel(self) -> None:
+        if self.cancel_event is not None:
+            self.cancel_event.set()
 
 
 @dataclass
@@ -122,6 +128,7 @@ class SessionManager:
         if session is None:
             return
         if self._clock() - session.last_seen >= self._idle_timeout_seconds:
+            self.cancel_operations(session)
             self._session = None
 
     def _matches_active_token(self, token: str | None) -> bool:
@@ -184,13 +191,31 @@ class SessionManager:
         self._session.last_seen = self._clock()
         return self._session
 
+    def cancel_operations(
+        self,
+        session: PresenterSession,
+        *,
+        tenant: TenantRole | None = None,
+    ) -> int:
+        cancelled = 0
+        for op in list(session.active_ops.values()):
+            if tenant is not None and op.tenant != tenant:
+                continue
+            op.cancel()
+            cancelled += 1
+        return cancelled
+
     def logout(self, token: str | None) -> None:
-        self.require_session(token, conflict_on_wrong_token=False)
+        session = self.require_session(token, conflict_on_wrong_token=False)
+        self.cancel_operations(session)
         self._session = None
 
     def set_tenant(self, token: str | None, tenant: TenantRole) -> PresenterSession:
         session = self.require_session(token)
-        session.active_tenant = tenant
+        if session.active_tenant != tenant:
+            old_tenant = session.active_tenant
+            self.cancel_operations(session, tenant=old_tenant)
+            session.active_tenant = tenant
         return session
 
     def start_operation(
@@ -200,6 +225,7 @@ class SessionManager:
         kind: str,
         tenant: TenantRole,
         run_id: str,
+        cancel_event: asyncio.Event | None = None,
     ) -> ActiveOp:
         if session.reset_in_progress:
             raise SessionBusyError("A fresh run is currently being prepared")
@@ -211,6 +237,7 @@ class SessionManager:
             tenant=tenant,
             run_id=run_id,
             started_at=self._clock(),
+            cancel_event=cancel_event,
         )
         session.active_ops[op.op_id] = op
         return op

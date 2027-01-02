@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import codecs
+import json
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable
 
+import anyio
+import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -176,7 +181,7 @@ def create_app(
         response.headers["Content-Security-Policy"] = CSP_HEADER
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        if request.url.path.startswith("/api/") or request.url.path == "/":
+        if (request.url.path.startswith("/api/") or request.url.path == "/") and "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -370,6 +375,268 @@ def create_app(
                 "error": None,
                 "raw_detail": None,
             },
+        )
+
+    @app.post("/api/chat/stream")
+    async def chat_stream(body: ChatRequest, request: Request):
+        runtime_settings, sessions, gateway = get_runtime(request)
+        _verify_same_origin(request, runtime_settings)
+        token = request.cookies.get(runtime_settings.cookie_name)
+        try:
+            session = sessions.require_session(token)
+        except UnauthenticatedError:
+            return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+        except SessionLockedError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Another presenter session is currently active."},
+            )
+
+        prompt = body.prompt.strip()
+        if not prompt:
+            return JSONResponse(status_code=422, content={"detail": "Prompt must not be empty"})
+
+        if body.tenant != session.active_tenant:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": f"Active tenant is {session.active_tenant}, not {body.tenant}."},
+            )
+
+        cancel_event = asyncio.Event()
+        try:
+            op = sessions.start_operation(
+                session,
+                kind="chat_stream",
+                tenant=body.tenant,
+                run_id=body.run_id,
+                cancel_event=cancel_event,
+            )
+        except StaleRunError as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+        except SessionBusyError as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+        preset = TENANT_CHAT_PRESETS[body.tenant]
+        creds = session.tenants[body.tenant]
+        max_tokens = body.max_tokens if body.max_tokens is not None else preset.default_max_tokens
+        upstream_body = {
+            "model": preset.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+
+        gw_response: httpx.Response | None = None
+        req_id: str | None = None
+        trace_id: str | None = None
+        retry_after: str | None = None
+
+        open_task = asyncio.create_task(
+            gateway.open_chat_stream(api_key=creds.api_key, body=upstream_body)
+        )
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {open_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+            if cancel_task in done or cancel_event.is_set():
+                if open_task in done and not open_task.cancelled():
+                    try:
+                        gw_response, _, _, _ = open_task.result()
+                    except BaseException:
+                        gw_response = None
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": "Stream cancelled due to tenant switch or sign-out."},
+                )
+
+            gw_response, req_id, trace_id, retry_after = open_task.result()
+        except GatewayUpstreamError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status_code": 502,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "request_id": None,
+                    "trace_id": None,
+                    "retry_after": None,
+                    "model": preset.model,
+                    "simulated_price": preset.simulated_price,
+                    "content": None,
+                    "error": "Gateway unavailable",
+                    "raw_detail": sessions.redact(str(exc)),
+                },
+            )
+        finally:
+            if open_task.done() and not open_task.cancelled():
+                try:
+                    gw_response = gw_response or open_task.result()[0]
+                except BaseException:
+                    pass
+            # If we exited via cancel or exception (gw_response not proceeding below), clean up.
+            if gw_response is None or cancel_event.is_set():
+                with anyio.CancelScope(shield=True):
+                    if gw_response is not None:
+                        try:
+                            await gw_response.aclose()
+                        except Exception:
+                            pass
+                    sessions.finish_operation(session, op.op_id)
+
+        if cancel_event.is_set():
+            try:
+                with anyio.CancelScope(shield=True):
+                    await gw_response.aclose()
+            finally:
+                sessions.finish_operation(session, op.op_id)
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Stream cancelled due to tenant switch or sign-out."},
+            )
+
+        if gw_response.status_code >= 400:
+            try:
+                err_bytes = await gw_response.aread()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await gw_response.aclose()
+                    finally:
+                        sessions.finish_operation(session, op.op_id)
+
+            raw_text = err_bytes.decode("utf-8", errors="replace")
+            json_body: dict[str, Any] | None = None
+            if raw_text:
+                try:
+                    parsed = json.loads(raw_text)
+                    if isinstance(parsed, dict):
+                        json_body = parsed
+                except ValueError:
+                    json_body = None
+
+            gw_err = GatewayResponse(
+                status_code=gw_response.status_code,
+                json_body=json_body,
+                text_body=raw_text,
+                request_id=req_id,
+                trace_id=trace_id,
+                retry_after=retry_after,
+            )
+            err_summary, raw_detail = _extract_error_summary(gw_err)
+
+            err_headers: dict[str, str] = {
+                "X-Plato-Tenant": body.tenant,
+                "X-Plato-Run-Id": op.run_id,
+            }
+            if retry_after:
+                err_headers["Retry-After"] = sessions.redact(retry_after) or ""
+            if req_id:
+                err_headers["X-Request-Id"] = sessions.redact(req_id) or ""
+            if trace_id:
+                err_headers["X-Trace-Id"] = sessions.redact(trace_id) or ""
+
+            return JSONResponse(
+                status_code=gw_response.status_code,
+                headers=err_headers,
+                content={
+                    "ok": False,
+                    "status_code": gw_response.status_code,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "request_id": sessions.redact(req_id),
+                    "trace_id": sessions.redact(trace_id),
+                    "retry_after": sessions.redact(retry_after),
+                    "model": preset.model,
+                    "simulated_price": preset.simulated_price,
+                    "content": None,
+                    "error": sessions.redact(err_summary),
+                    "raw_detail": sessions.redact(raw_detail),
+                },
+            )
+
+        resp_headers: dict[str, str] = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Plato-Tenant": body.tenant,
+            "X-Plato-Run-Id": op.run_id,
+        }
+        if req_id:
+            resp_headers["X-Request-Id"] = sessions.redact(req_id) or ""
+        if trace_id:
+            resp_headers["X-Trace-Id"] = sessions.redact(trace_id) or ""
+
+        async def event_generator():
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            line_buffer = ""
+            chunk_iter = gw_response.aiter_bytes().__aiter__()
+            cancel_waiter = asyncio.create_task(cancel_event.wait())
+            next_task: asyncio.Task[bytes] | None = None
+            try:
+                while not cancel_event.is_set():
+                    if await request.is_disconnected():
+                        break
+                    next_task = asyncio.create_task(chunk_iter.__anext__())
+                    done, pending = await asyncio.wait(
+                        {next_task, cancel_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_waiter in done or cancel_event.is_set():
+                        if next_task in pending:
+                            next_task.cancel()
+                            await asyncio.gather(next_task, return_exceptions=True)
+                        break
+
+                    try:
+                        raw_chunk = next_task.result()
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        next_task = None
+
+                    if not raw_chunk:
+                        continue
+
+                    decoded = decoder.decode(raw_chunk)
+                    line_buffer += decoded
+                    lines = line_buffer.split("\n")
+                    line_buffer = lines.pop()
+                    if lines:
+                        out = "\n".join(sessions.redact(line) or "" for line in lines) + "\n"
+                        yield out.encode("utf-8")
+
+                if not cancel_event.is_set() and not await request.is_disconnected():
+                    tail = decoder.decode(b"", final=True)
+                    remainder = line_buffer + tail
+                    if remainder:
+                        yield (sessions.redact(remainder) or "").encode("utf-8")
+            except (GeneratorExit, asyncio.CancelledError):
+                raise
+            finally:
+                with anyio.CancelScope(shield=True):
+                    if next_task is not None and not next_task.done():
+                        next_task.cancel()
+                        await asyncio.gather(next_task, return_exceptions=True)
+                    if not cancel_waiter.done():
+                        cancel_waiter.cancel()
+                        await asyncio.gather(cancel_waiter, return_exceptions=True)
+                    try:
+                        await gw_response.aclose()
+                    except Exception:
+                        pass
+                    sessions.finish_operation(session, op.op_id)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers=resp_headers,
         )
 
     return app

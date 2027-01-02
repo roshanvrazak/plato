@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import select
+import socket
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,11 +20,27 @@ class RecordedRequest:
 
 
 @dataclass
+class StreamScript:
+    """Controlled SSE stream script for deterministic streaming tests."""
+
+    chunks: list[tuple[bytes, threading.Event | None]]
+    status: int = 200
+    headers: dict[str, str] = field(default_factory=dict)
+    started: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+    chunks_sent: int = 0
+    aborted: bool = False
+    wait_after_last_seconds: float = 0.0
+    wait_on_abort_event: threading.Event | None = None
+
+
+@dataclass
 class FakeGatewayState:
     requests: list[RecordedRequest] = field(default_factory=list)
     next_status: int = 200
     next_headers: dict[str, str] = field(default_factory=dict)
     next_body: dict[str, Any] | str | None = None
+    next_stream: StreamScript | None = None
     fail_on_next: bool = False
     delay_seconds: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -33,6 +51,7 @@ class FakeGatewayState:
             self.next_status = 200
             self.next_headers = {}
             self.next_body = None
+            self.next_stream = None
             self.fail_on_next = False
             self.delay_seconds = 0.0
 
@@ -67,14 +86,20 @@ class FakeGatewayServer:
                     status = state.next_status
                     extra_headers = dict(state.next_headers)
                     override_body = state.next_body
+                    stream_script = state.next_stream
                     delay = state.delay_seconds
                     state.next_status = 200
                     state.next_headers = {}
                     state.next_body = None
+                    state.next_stream = None
                     state.delay_seconds = 0.0
 
                 if delay:
                     threading.Event().wait(delay)
+
+                if stream_script is not None:
+                    self._serve_stream(stream_script, lower_headers, extra_headers)
+                    return
 
                 if override_body is None:
                     model = parsed.get("model") if isinstance(parsed, dict) else "unknown"
@@ -114,6 +139,56 @@ class FakeGatewayServer:
                     self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(body_bytes)
+
+            def _serve_stream(
+                self,
+                script: StreamScript,
+                lower_headers: dict[str, str],
+                extra_headers: dict[str, str],
+            ) -> None:
+                api_key = lower_headers.get("x-api-key", "")
+                tenant_tag = "A" if api_key.endswith("-a") else ("B" if api_key.endswith("-b") else "?")
+                merged = {
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                    "X-Request-Id": f"req-stream-{tenant_tag}-1",
+                    "X-Trace-Id": f"abcdef0123456789abcdef012345670{tenant_tag if tenant_tag in ('A', 'B') else '0'}",
+                    **extra_headers,
+                    **script.headers,
+                }
+                self.send_response(script.status)
+                for hk, hv in merged.items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.flush()
+                script.started.set()
+                try:
+                    for chunk, gate in script.chunks:
+                        if gate is not None:
+                            waited = 0.0
+                            while not gate.is_set() and waited < 10.0:
+                                readable, _, _ = select.select([self.connection], [], [], 0.05)
+                                if readable:
+                                    try:
+                                        peek = self.connection.recv(1, socket.MSG_PEEK)
+                                    except OSError:
+                                        peek = b""
+                                    if peek == b"":
+                                        script.aborted = True
+                                        break
+                                waited += 0.05
+                            if script.aborted or not gate.is_set():
+                                script.aborted = True
+                                break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        script.chunks_sent += 1
+                    if not script.aborted and script.wait_after_last_seconds > 0:
+                        threading.Event().wait(script.wait_after_last_seconds)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    script.aborted = True
+                finally:
+                    script.closed.set()
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_port}"
