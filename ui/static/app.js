@@ -23,6 +23,23 @@
   const DEFAULT_PROMPT = 'Explain why an LLM gateway rate-limits requests.';
   const DEMO_INDEX_NAME = 'handbook';
   const DEFAULT_RAG_QUERY = 'What is the review window?';
+  const POLICY_PRESETS = [
+    {
+      id: 'deny-model',
+      label: 'Deny model',
+      description: 'Requests an unpermitted model (403 allowlist denial — Tenant A or B).',
+    },
+    {
+      id: 'token-limit',
+      label: 'Hit token rate limit',
+      description: 'Exceeds Tenant A chat token bucket (429 rate_limit_exceeded, bucket: tokens).',
+    },
+    {
+      id: 'spend-budget',
+      label: 'Exceed spend budget',
+      description: 'Exceeds Tenant B London-day simulated budget (429 daily_budget_exceeded).',
+    },
+  ];
   const RAG_SAMPLES = {
     A: {
       text: 'onboarding-tenant-a.txt',
@@ -81,7 +98,7 @@
       return true;
     }
     for (const st of viewStates.values()) {
-      if (st.pending || st.ragPending) return true;
+      if (st.pending || st.policyPending || st.ragPending) return true;
     }
     return false;
   }
@@ -117,6 +134,8 @@
         prompt: DEFAULT_PROMPT,
         pending: false,
         result: null,
+        policyPending: false,
+        policyResults: {},
         ragQuery: DEFAULT_RAG_QUERY,
         ragPending: false,
         ragUploadResult: null,
@@ -164,6 +183,30 @@
     if (result.pending) return result.streaming ? 'Streaming…' : 'Sending request…';
     if (result.stopped) return 'Stream stopped';
     if (result.streaming) return 'Streaming…';
+    if (result.kind === 'policy') {
+      if (result.ok) {
+        return `${result.status_code} Allowed`;
+      }
+      if (result.status_code === 403 && result.policy_type === 'model_denied') {
+        return '403 Model denied';
+      }
+      if (result.status_code === 403) {
+        return `${result.status_code} Forbidden`;
+      }
+      if (result.policy_type === 'token_rate_limit') {
+        return `${result.status_code} Rate limited (tokens)`;
+      }
+      if (result.policy_type === 'request_rate_limit') {
+        return `${result.status_code} Rate limited (requests)`;
+      }
+      if (result.policy_type === 'spend_budget_exceeded') {
+        return `${result.status_code} Spend budget exceeded`;
+      }
+      if (result.policy_type === 'token_allowance_exceeded') {
+        return `${result.status_code} Token allowance exceeded`;
+      }
+      return `${result.status_code} Policy rejected`;
+    }
     if (result.kind === 'rag_upload') {
       if (result.ok) {
         if (result.status_code === 200 && (result.outcome === 'noop' || result.outcome === 'already_indexed')) {
@@ -241,6 +284,7 @@
         st.latest = st.result;
       }
       st.pending = false;
+      st.policyPending = false;
       st.ragPending = false;
     }
   }
@@ -349,6 +393,142 @@
     }
     details.appendChild(list);
     container.appendChild(details);
+  }
+
+  function policyBadgeClass(res) {
+    if (res.ok) return 'status policy-allowed';
+    if (res.policy_type === 'spend_budget_exceeded') return 'status policy-budget';
+    if (res.policy_type === 'token_rate_limit' || res.policy_type === 'request_rate_limit') {
+      return 'status policy-rate';
+    }
+    return 'status rejected';
+  }
+
+  function formatPolicyRetryGuidance(res) {
+    const fields = res.policy_fields || {};
+    const secs = res.retry_after || (fields.retry_after_seconds !== undefined ? String(fields.retry_after_seconds) : null);
+    if (!secs) return null;
+    if (res.policy_type === 'spend_budget_exceeded') {
+      return `Retry after ${secs}s (until next Europe/London midnight).`;
+    }
+    return `Retry after ${secs}s before trying again.`;
+  }
+
+  function renderPolicyResults(container, st) {
+    clearNode(container);
+    if (st.policyPending) {
+      container.appendChild(
+        el('div', { role: 'status', className: 'status', textContent: 'Checking policy against gateway…' }),
+      );
+    }
+
+    const entries = POLICY_PRESETS
+      .map((preset) => [preset, st.policyResults && st.policyResults[preset.id]])
+      .filter(([, res]) => Boolean(res));
+
+    if (!entries.length) {
+      if (!st.policyPending) {
+        container.appendChild(
+          el('p', {
+            className: 'muted',
+            textContent: `No policy checks run for Tenant ${session.active_tenant} in this Demo Run yet.`,
+          }),
+        );
+      }
+      return;
+    }
+
+    const list = el('div', { className: 'policy-list' });
+    for (const [preset, res] of entries) {
+      const fields = res.policy_fields || {};
+      const cardHeader = el(
+        'div',
+        { className: 'policy-card-header' },
+        el('div', {
+          role: 'status',
+          className: policyBadgeClass(res),
+          textContent: statusSummary(res),
+        }),
+        el('span', { className: 'meta-pill', textContent: preset.label }),
+        res.model ? el('code', { textContent: res.model }) : null,
+        res.simulated_price
+          ? el('span', { className: 'price-badge simulated', textContent: 'Simulated price' })
+          : null,
+      );
+
+      const card = el('article', {
+        className: 'policy-card',
+        id: `policy-card-${preset.id}`,
+      }, cardHeader);
+
+      if (res.ok) {
+        card.appendChild(
+          el('p', {
+            className: 'result-output',
+            textContent: res.content || 'Gateway allowed this request (no rejection returned).',
+          }),
+        );
+      } else {
+        const messageText = fields.detail || res.error || 'Policy rejected request';
+        if (res.policy_type === 'model_denied' || res.status_code === 403) {
+          card.appendChild(el('p', { className: 'result-output', textContent: messageText }));
+        } else {
+          const grid = el('div', { className: 'detail-list' });
+          if (fields.type) grid.appendChild(makeDetailRow('Error type', String(fields.type)));
+          if (fields.bucket) grid.appendChild(makeDetailRow('Bucket', String(fields.bucket)));
+          if (fields.tokens_remaining !== undefined) {
+            grid.appendChild(makeDetailRow('Tokens remaining', String(fields.tokens_remaining)));
+          }
+          if (fields.reason) grid.appendChild(makeDetailRow('Reason', String(fields.reason)));
+          if (fields.spent_today_pence !== undefined) {
+            grid.appendChild(makeDetailRow('spent_today_pence', String(fields.spent_today_pence)));
+          }
+          if (fields.budget_pence !== undefined) {
+            grid.appendChild(makeDetailRow('budget_pence', String(fields.budget_pence)));
+          }
+          if (fields.estimated_cost_pence !== undefined) {
+            grid.appendChild(makeDetailRow('estimated_cost_pence', String(fields.estimated_cost_pence)));
+          }
+          if (fields.tokens_used !== undefined) {
+            grid.appendChild(makeDetailRow('tokens_used', String(fields.tokens_used)));
+          }
+          if (fields.daily_token_budget !== undefined) {
+            grid.appendChild(makeDetailRow('daily_token_budget', String(fields.daily_token_budget)));
+          }
+          if (fields.retry_after_seconds !== undefined) {
+            grid.appendChild(makeDetailRow('retry_after_seconds', `${fields.retry_after_seconds}s`));
+          }
+          if (!grid.hasChildNodes()) {
+            card.appendChild(el('p', { className: 'result-output', textContent: messageText }));
+          } else {
+            card.appendChild(grid);
+          }
+        }
+      }
+
+      const retryGuidance = !res.ok ? formatPolicyRetryGuidance(res) : null;
+      if (retryGuidance) {
+        card.appendChild(el('p', { className: 'notice', textContent: retryGuidance }));
+      }
+
+      const details = el('details', null, el('summary', { textContent: 'Policy details' }));
+      const dlist = el('div', { className: 'detail-list' });
+      dlist.appendChild(makeDetailRow('HTTP status', String(res.status_code)));
+      dlist.appendChild(makeDetailRow('Policy outcome', String(res.policy_type || 'unknown')));
+      if (res.model) dlist.appendChild(makeDetailRow('Model', res.model));
+      dlist.appendChild(makeDetailRow('Pricing', res.simulated_price ? 'Simulated price' : 'Free local alias'));
+      if (res.retry_after) dlist.appendChild(makeDetailRow('Retry-After', `${res.retry_after}s`));
+      if (res.request_id) dlist.appendChild(makeDetailRow('Request ID', res.request_id));
+      if (res.trace_id) dlist.appendChild(makeDetailRow('Trace ID', res.trace_id));
+      if (res.error) dlist.appendChild(makeDetailRow('Error', res.error));
+      if (res.raw_detail) dlist.appendChild(makeDetailRow('Detail', res.raw_detail));
+      details.appendChild(dlist);
+      card.appendChild(details);
+
+      list.appendChild(card);
+    }
+
+    container.appendChild(list);
   }
 
   function renderRagUploadResult(container, st) {
@@ -835,16 +1015,41 @@
       els.activePanel.appendChild(actions);
       els.activePanel.appendChild(resultBox);
     } else if (activeStep === 1) {
-      els.activePanel.appendChild(
-        el(
-          'div',
-          { className: 'result' },
-          el('p', {
-            className: 'muted',
-            textContent: 'Live policy rejection actions (model deny, token rate limit, and daily spend budget) will be connected in the next walkthrough slice.',
-          }),
-        ),
+      const helperLine = el(
+        'p',
+        { className: 'policy-scope' },
+        'Tenant ',
+        el('strong', { textContent: 'A' }),
+        ' demonstrates ',
+        el('code', { textContent: 'token_limit' }),
+        ' (leaving the request bucket usable for Retrieval). Tenant ',
+        el('strong', { textContent: 'B' }),
+        ' demonstrates ',
+        el('code', { textContent: 'spend_budget' }),
+        ' using ',
+        el('code', { textContent: 'local-llama3-simulated' }),
+        '.',
       );
+
+      const policyActions = el('div', { className: 'actions form-actions' });
+      for (const preset of POLICY_PRESETS) {
+        const btn = el('button', {
+          type: 'button',
+          id: `policy-${preset.id}-btn`,
+          disabled: st.policyPending || isResetActive(),
+          title: preset.description,
+          textContent: preset.label,
+        });
+        btn.addEventListener('click', () => runPolicyCheck(preset.id));
+        policyActions.appendChild(btn);
+      }
+
+      const policyResultBox = el('div', { className: 'result', id: 'policy-results' });
+      renderPolicyResults(policyResultBox, st);
+
+      els.activePanel.appendChild(helperLine);
+      els.activePanel.appendChild(policyActions);
+      els.activePanel.appendChild(policyResultBox);
     } else if (activeStep === 2) {
       const sampleNames = RAG_SAMPLES[tenant] || RAG_SAMPLES.A;
       const scopeLine = el(
@@ -1425,6 +1630,100 @@
         st.pending = false;
         render();
         if (st.result && st.result.ok) {
+          refreshSpendEvidence(tenant, runId);
+        }
+      }
+    }
+  }
+
+  async function runPolicyCheck(presetId) {
+    if (!session.authenticated || isResetActive()) return;
+    const tenant = session.active_tenant;
+    const runId = session.run_id;
+    const st = getViewState(runId, tenant);
+
+    cancelInFlightDisplay();
+    const myGeneration = activeGeneration;
+    const controller = new AbortController();
+    activeAbortController = controller;
+    st.policyPending = true;
+    render();
+
+    const isCurrent = () => (
+      myGeneration === activeGeneration
+      && session.run_id === runId
+      && session.active_tenant === tenant
+    );
+    let policyRecord = null;
+
+    try {
+      const resp = await fetch(`/api/policy/${encodeURIComponent(presetId)}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ tenant, run_id: runId }),
+      });
+      const data = await readJsonSafe(resp);
+      if (!isCurrent()) return;
+      if (resp.status === 401) {
+        await refreshSession();
+        return;
+      }
+      const record = (data && typeof data.ok === 'boolean')
+        ? { ...data, kind: 'policy' }
+        : {
+            kind: 'policy',
+            ok: false,
+            preset: presetId,
+            status_code: resp.status,
+            tenant,
+            run_id: runId,
+            model: null,
+            simulated_price: false,
+            policy_type: 'rejected',
+            policy_fields: {},
+            retry_after: resp.headers.get('retry-after'),
+            request_id: null,
+            trace_id: null,
+            content: null,
+            error: (data && data.detail) || `Policy check failed (HTTP ${resp.status})`,
+            raw_detail: null,
+          };
+      policyRecord = record;
+      st.policyResults = { ...(st.policyResults || {}), [presetId]: record };
+      st.latest = record;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!isCurrent()) return;
+      const errRecord = {
+        kind: 'policy',
+        ok: false,
+        preset: presetId,
+        status_code: 0,
+        tenant,
+        run_id: runId,
+        model: null,
+        simulated_price: false,
+        policy_type: 'network_error',
+        policy_fields: {},
+        retry_after: null,
+        request_id: null,
+        trace_id: null,
+        content: null,
+        error: 'Network error while contacting the UI service.',
+        raw_detail: null,
+      };
+      st.policyResults = { ...(st.policyResults || {}), [presetId]: errRecord };
+      st.latest = errRecord;
+    } finally {
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+      }
+      if (isCurrent()) {
+        st.policyPending = false;
+        render();
+        if (policyRecord && policyRecord.ok) {
           refreshSpendEvidence(tenant, runId);
         }
       }
