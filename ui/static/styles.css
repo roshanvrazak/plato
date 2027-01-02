@@ -323,10 +323,51 @@ summary {
   font-weight: 600;
 }
 
-.rag-scope {
+.rag-scope, .policy-scope {
   margin-top: .5rem;
   font-size: .92rem;
   color: var(--muted);
+}
+
+.policy-list {
+  display: grid;
+  gap: .75rem;
+  margin-top: .5rem;
+}
+
+.policy-card {
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+  padding: .75rem;
+  background: #fff;
+  display: grid;
+  gap: .45rem;
+}
+
+.policy-card-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .45rem;
+}
+
+.policy-card-header .status {
+  margin-bottom: 0;
+}
+
+.status.policy-allowed {
+  background: var(--soft);
+  border: 1px solid var(--green);
+}
+
+.status.policy-rate {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+}
+
+.status.policy-budget {
+  background: var(--reject-bg);
+  border: 1px solid #a34818;
 }
 
 .chunk-list {

@@ -5,6 +5,7 @@ import codecs
 import json
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -75,6 +76,110 @@ class RagQueryRequest(BaseModel):
     run_id: str
     query: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=10)
+
+
+class PolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    tenant: TenantRole
+    run_id: str
+    prompt: str | None = Field(default=None, max_length=2000)
+
+
+@dataclass(frozen=True)
+class _PolicyPresetSpec:
+    model: str
+    max_tokens: int
+    default_prompt: str
+    simulated_price: bool
+
+
+POLICY_PRESETS: dict[str, _PolicyPresetSpec] = {
+    "deny-model": _PolicyPresetSpec(
+        model="anthropic/claude-3-5-sonnet-20241022",
+        max_tokens=32,
+        default_prompt="Policy check: unpermitted model.",
+        simulated_price=False,
+    ),
+    "token-limit": _PolicyPresetSpec(
+        model="local-llama3",
+        max_tokens=512,
+        default_prompt="Policy check: exceed chat token bucket.",
+        simulated_price=False,
+    ),
+    "spend-budget": _PolicyPresetSpec(
+        model="local-llama3-simulated",
+        max_tokens=256,
+        default_prompt="Policy check: exceed London-day spend budget.",
+        simulated_price=True,
+    ),
+}
+
+_SAFE_POLICY_SCALAR_KEYS = (
+    "type",
+    "bucket",
+    "tokens_remaining",
+    "reason",
+    "spent_today_pence",
+    "budget_pence",
+    "estimated_cost_pence",
+    "tokens_used",
+    "daily_token_budget",
+    "retry_after_seconds",
+)
+
+
+def _classify_policy_outcome(
+    resp: GatewayResponse,
+    redact: Callable[[str | None], str | None],
+) -> tuple[str, dict[str, Any]]:
+    if resp.status_code < 400:
+        return "allowed", {}
+
+    data = resp.json_body
+    if resp.status_code == 403:
+        detail_msg: str | None = None
+        if isinstance(data, dict):
+            raw_detail = data.get("detail")
+            if isinstance(raw_detail, str) and raw_detail:
+                detail_msg = raw_detail
+            elif isinstance(data.get("error"), dict):
+                raw_msg = data["error"].get("message")
+                if isinstance(raw_msg, str) and raw_msg:
+                    detail_msg = raw_msg
+        fields: dict[str, Any] = {}
+        if detail_msg:
+            fields["detail"] = redact(detail_msg)
+        policy_type = "model_denied" if (detail_msg and "model" in detail_msg.lower()) else "forbidden"
+        return policy_type, fields
+
+    if resp.status_code == 429 and isinstance(data, dict) and isinstance(data.get("error"), dict):
+        err = data["error"]
+        fields = {}
+        for key in _SAFE_POLICY_SCALAR_KEYS:
+            if key not in err:
+                continue
+            val = err[key]
+            if isinstance(val, str):
+                fields[key] = redact(val)
+            elif isinstance(val, (int, float, bool)):
+                fields[key] = val
+        err_type = err.get("type")
+        bucket = err.get("bucket")
+        if err_type == "rate_limit_exceeded":
+            if bucket == "tokens":
+                return "token_rate_limit", fields
+            if bucket == "requests":
+                return "request_rate_limit", fields
+            return "rate_limit_exceeded", fields
+        if err_type == "daily_budget_exceeded":
+            return "spend_budget_exceeded", fields
+        if err_type == "token_allowance_exceeded":
+            return "token_allowance_exceeded", fields
+        if isinstance(err_type, str) and err_type:
+            return redact(err_type) or "rate_limited", fields
+        return "rate_limited", fields
+
+    return "rejected", {}
 
 
 def _extract_assistant_content(data: dict[str, Any] | None) -> str | None:
@@ -1016,6 +1121,132 @@ def create_app(
                 "retry_after": sessions.redact(gw_resp.retry_after),
                 "error": None,
                 "error_code": None,
+            },
+        )
+
+    @app.post("/api/policy/{preset}")
+    async def policy_check(preset: str, body: PolicyRequest, request: Request):
+        runtime_settings, sessions, gateway = get_runtime(request)
+        _verify_same_origin(request, runtime_settings)
+        token = request.cookies.get(runtime_settings.cookie_name)
+        try:
+            session = sessions.require_session(token)
+        except UnauthenticatedError:
+            return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+        except SessionLockedError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Another presenter session is currently active."},
+            )
+
+        spec = POLICY_PRESETS.get(preset)
+        if spec is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Unknown policy preset '{sessions.redact(preset)}'"},
+            )
+
+        if body.tenant != session.active_tenant:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": f"Active tenant is {session.active_tenant}, not {body.tenant}."},
+            )
+
+        try:
+            op = sessions.start_operation(
+                session,
+                kind=f"policy:{preset}",
+                tenant=body.tenant,
+                run_id=body.run_id,
+            )
+        except (StaleRunError, SessionBusyError) as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+        prompt = (body.prompt or "").strip() or spec.default_prompt
+        creds = session.tenants[body.tenant]
+        upstream_body = {
+            "model": spec.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": spec.max_tokens,
+            "stream": False,
+        }
+
+        try:
+            gw_resp = await gateway.chat_completion(api_key=creds.api_key, body=upstream_body)
+        except GatewayUpstreamError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "preset": preset,
+                    "status_code": 502,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "model": spec.model,
+                    "simulated_price": spec.simulated_price,
+                    "policy_type": "gateway_unavailable",
+                    "policy_fields": {},
+                    "retry_after": None,
+                    "request_id": None,
+                    "trace_id": None,
+                    "content": None,
+                    "error": "Gateway unavailable",
+                    "raw_detail": sessions.redact(str(exc)),
+                },
+            )
+        finally:
+            sessions.finish_operation(session, op.op_id)
+
+        headers: dict[str, str] = {}
+        safe_retry_after = sessions.redact(gw_resp.retry_after)
+        if safe_retry_after:
+            headers["Retry-After"] = safe_retry_after
+
+        policy_type, policy_fields = _classify_policy_outcome(gw_resp, sessions.redact)
+        if gw_resp.status_code >= 400:
+            err_summary, raw_detail = _extract_error_summary(gw_resp)
+            return JSONResponse(
+                status_code=gw_resp.status_code,
+                headers=headers,
+                content={
+                    "ok": False,
+                    "preset": preset,
+                    "status_code": gw_resp.status_code,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "model": spec.model,
+                    "simulated_price": spec.simulated_price,
+                    "policy_type": policy_type,
+                    "policy_fields": policy_fields,
+                    "retry_after": safe_retry_after,
+                    "request_id": sessions.redact(gw_resp.request_id),
+                    "trace_id": sessions.redact(gw_resp.trace_id),
+                    "content": None,
+                    "error": sessions.redact(err_summary),
+                    "raw_detail": sessions.redact(raw_detail),
+                },
+            )
+
+        content = _extract_assistant_content(gw_resp.json_body)
+        return JSONResponse(
+            status_code=gw_resp.status_code,
+            headers=headers,
+            content={
+                "ok": True,
+                "preset": preset,
+                "status_code": gw_resp.status_code,
+                "tenant": body.tenant,
+                "run_id": op.run_id,
+                "model": spec.model,
+                "simulated_price": spec.simulated_price,
+                "policy_type": policy_type,
+                "policy_fields": policy_fields,
+                "retry_after": safe_retry_after,
+                "request_id": sessions.redact(gw_resp.request_id),
+                "trace_id": sessions.redact(gw_resp.trace_id),
+                "content": sessions.redact(content),
+                "error": None,
+                "raw_detail": None,
             },
         )
 
