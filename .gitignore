@@ -10,6 +10,10 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
 
 # Environment
 .env
@@ -19,7 +23,8 @@ build/
 # Terraform
 **/.terraform/
 *.tfstate
-*.tfstate.backup
+*.tfstate.*
+.terraform.tfstate.lock.info
 *.tfplan
 crash.log
 override.tf
@@ -38,3 +43,7 @@ override.tf.json
 
 # macOS
 .DS_Store
+
+# Local runbooks and verification notes
+/docs/milestones/
+/docs/plato_completion_runbook.md
