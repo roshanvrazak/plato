@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -36,6 +37,8 @@ TENANT_CHAT_PRESETS: dict[TenantRole, TenantChatPreset] = {
 class TenantCreds:
     role: TenantRole
     api_key: str = field(repr=False)
+    tenant_id: str | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,7 @@ class PresenterSession:
     run_number: int = 1
     active_ops: dict[str, ActiveOp] = field(default_factory=dict)
     reset_in_progress: bool = False
+    previous_run_ids: set[str] = field(default_factory=set)
 
 
 class InvalidPassphraseError(Exception):
@@ -115,6 +119,8 @@ class SessionManager:
         self._provision_token = provision_token
         self._idle_timeout_seconds = idle_timeout_seconds
         self._clock = clock
+        self._lock = threading.RLock()
+        self._extra_secrets: set[str] = set()
         self._session: PresenterSession | None = None
 
     def _expire_if_idle(self) -> None:
@@ -141,30 +147,31 @@ class SessionManager:
         if not self.verify_passphrase(passphrase):
             raise InvalidPassphraseError("Invalid presenter passphrase")
 
-        self._expire_if_idle()
-        now = self._clock()
+        with self._lock:
+            self._expire_if_idle()
+            now = self._clock()
 
-        if self._session is not None:
-            if self._matches_active_token(existing_token):
-                new_token = secrets.token_urlsafe(32)
-                self._session.token_hash = hash_token(new_token)
-                self._session.last_seen = now
-                return self._session, new_token
-            raise SessionLockedError("Another presenter session is already active")
+            if self._session is not None:
+                if self._matches_active_token(existing_token):
+                    new_token = secrets.token_urlsafe(32)
+                    self._session.token_hash = hash_token(new_token)
+                    self._session.last_seen = now
+                    return self._session, new_token
+                raise SessionLockedError("Another presenter session is already active")
 
-        raw_token = secrets.token_urlsafe(32)
-        session = PresenterSession(
-            session_id=str(uuid.uuid4()),
-            token_hash=hash_token(raw_token),
-            created_at=now,
-            last_seen=now,
-            tenants={
-                "A": TenantCreds(role="A", api_key=self._initial_keys["A"]),
-                "B": TenantCreds(role="B", api_key=self._initial_keys["B"]),
-            },
-        )
-        self._session = session
-        return session, raw_token
+            raw_token = secrets.token_urlsafe(32)
+            session = PresenterSession(
+                session_id=str(uuid.uuid4()),
+                token_hash=hash_token(raw_token),
+                created_at=now,
+                last_seen=now,
+                tenants={
+                    "A": TenantCreds(role="A", api_key=self._initial_keys["A"]),
+                    "B": TenantCreds(role="B", api_key=self._initial_keys["B"]),
+                },
+            )
+            self._session = session
+            return session, raw_token
 
     def require_session(
         self,
@@ -172,26 +179,79 @@ class SessionManager:
         *,
         conflict_on_wrong_token: bool = True,
     ) -> PresenterSession:
-        self._expire_if_idle()
-        if self._session is None:
-            raise UnauthenticatedError("Presenter sign-in required")
-        if not token:
-            raise UnauthenticatedError("Presenter sign-in required")
-        if not self._matches_active_token(token):
-            if conflict_on_wrong_token:
-                raise SessionLockedError("Another presenter session is currently active")
-            raise UnauthenticatedError("Invalid presenter session")
-        self._session.last_seen = self._clock()
-        return self._session
+        with self._lock:
+            self._expire_if_idle()
+            if self._session is None:
+                raise UnauthenticatedError("Presenter sign-in required")
+            if not token:
+                raise UnauthenticatedError("Presenter sign-in required")
+            if not self._matches_active_token(token):
+                if conflict_on_wrong_token:
+                    raise SessionLockedError("Another presenter session is currently active")
+                raise UnauthenticatedError("Invalid presenter session")
+            self._session.last_seen = self._clock()
+            return self._session
 
     def logout(self, token: str | None) -> None:
-        self.require_session(token, conflict_on_wrong_token=False)
-        self._session = None
+        with self._lock:
+            self.require_session(token, conflict_on_wrong_token=False)
+            self._session = None
 
     def set_tenant(self, token: str | None, tenant: TenantRole) -> PresenterSession:
-        session = self.require_session(token)
-        session.active_tenant = tenant
-        return session
+        with self._lock:
+            session = self.require_session(token)
+            if session.reset_in_progress:
+                raise SessionBusyError("A fresh run is currently being prepared.")
+            session.active_tenant = tenant
+            return session
+
+    def register_ephemeral_secret(self, secret: str | None) -> None:
+        if not secret:
+            return
+        with self._lock:
+            self._extra_secrets.add(secret)
+
+    def begin_reset(self, token: str | None) -> tuple[PresenterSession, str, int]:
+        with self._lock:
+            session = self.require_session(token)
+            if session.reset_in_progress:
+                raise SessionBusyError("A fresh run is already being prepared.")
+            if session.active_ops:
+                raise SessionBusyError(
+                    "Wait for the active request to finish before starting a fresh run."
+                )
+            session.reset_in_progress = True
+            next_number = session.run_number + 1
+            next_run_id = f"run-{next_number}"
+            return session, next_run_id, next_number
+
+    def commit_reset(
+        self,
+        session: PresenterSession,
+        *,
+        run_id: str,
+        run_number: int,
+        tenant_a: TenantCreds,
+        tenant_b: TenantCreds,
+    ) -> PresenterSession:
+        with self._lock:
+            self._extra_secrets.add(tenant_a.api_key)
+            self._extra_secrets.add(tenant_b.api_key)
+            if self._session is not session:
+                raise UnauthenticatedError("Presenter session is no longer active")
+            session.previous_run_ids.add(session.run_id)
+            session.tenants = {"A": tenant_a, "B": tenant_b}
+            session.run_id = run_id
+            session.run_number = run_number
+            session.active_tenant = "A"
+            session.reset_in_progress = False
+            session.last_seen = self._clock()
+            return session
+
+    def abort_reset(self, session: PresenterSession) -> None:
+        with self._lock:
+            if self._session is session:
+                session.reset_in_progress = False
 
     def start_operation(
         self,
@@ -201,22 +261,24 @@ class SessionManager:
         tenant: TenantRole,
         run_id: str,
     ) -> ActiveOp:
-        if session.reset_in_progress:
-            raise SessionBusyError("A fresh run is currently being prepared")
-        if run_id != session.run_id:
-            raise StaleRunError("Stale demo run. Refresh the workspace to continue.")
-        op = ActiveOp(
-            op_id=str(uuid.uuid4()),
-            kind=kind,
-            tenant=tenant,
-            run_id=run_id,
-            started_at=self._clock(),
-        )
-        session.active_ops[op.op_id] = op
-        return op
+        with self._lock:
+            if session.reset_in_progress:
+                raise SessionBusyError("A fresh run is currently being prepared.")
+            if run_id != session.run_id or run_id in session.previous_run_ids:
+                raise StaleRunError("Stale demo run. Refresh the workspace to continue.")
+            op = ActiveOp(
+                op_id=str(uuid.uuid4()),
+                kind=kind,
+                tenant=tenant,
+                run_id=run_id,
+                started_at=self._clock(),
+            )
+            session.active_ops[op.op_id] = op
+            return op
 
     def finish_operation(self, session: PresenterSession, op_id: str) -> None:
-        session.active_ops.pop(op_id, None)
+        with self._lock:
+            session.active_ops.pop(op_id, None)
 
     def public_state(
         self,
@@ -224,39 +286,44 @@ class SessionManager:
         *,
         telemetry_links: dict[str, str] | None = None,
     ) -> dict[str, object]:
-        self._expire_if_idle()
-        if self._session is not None and self._matches_active_token(token):
-            s = self._session
+        with self._lock:
+            self._expire_if_idle()
+            if self._session is not None and self._matches_active_token(token):
+                s = self._session
+                return {
+                    "authenticated": True,
+                    "session_locked": False,
+                    "active_tenant": s.active_tenant,
+                    "run_id": s.run_id,
+                    "run_number": s.run_number,
+                    "busy": bool(s.active_ops) or s.reset_in_progress,
+                    "reset_in_progress": s.reset_in_progress,
+                    "telemetry_links": dict(telemetry_links or {}),
+                    "tenant_profiles": public_tenant_profiles(),
+                }
             return {
-                "authenticated": True,
-                "session_locked": False,
-                "active_tenant": s.active_tenant,
-                "run_id": s.run_id,
-                "run_number": s.run_number,
-                "busy": bool(s.active_ops) or s.reset_in_progress,
-                "telemetry_links": dict(telemetry_links or {}),
+                "authenticated": False,
+                "session_locked": self._session is not None,
+                "active_tenant": None,
+                "run_id": None,
+                "run_number": None,
+                "busy": False,
+                "reset_in_progress": False,
+                "telemetry_links": {},
                 "tenant_profiles": public_tenant_profiles(),
             }
-        return {
-            "authenticated": False,
-            "session_locked": self._session is not None,
-            "active_tenant": None,
-            "run_id": None,
-            "run_number": None,
-            "busy": False,
-            "telemetry_links": {},
-            "tenant_profiles": public_tenant_profiles(),
-        }
 
     def known_secrets(self) -> list[str]:
-        values: list[str] = list(self._initial_keys.values())
-        values.append(self._passphrase_bytes.decode("utf-8", errors="ignore"))
-        if self._provision_token:
-            values.append(self._provision_token)
-        if self._session is not None:
-            for creds in self._session.tenants.values():
-                values.append(creds.api_key)
-        return [v for v in values if v]
+        with self._lock:
+            values: list[str] = list(self._initial_keys.values())
+            values.append(self._passphrase_bytes.decode("utf-8", errors="ignore"))
+            if self._provision_token:
+                values.append(self._provision_token)
+            values.extend(self._extra_secrets)
+            if self._session is not None:
+                for creds in self._session.tenants.values():
+                    values.append(creds.api_key)
+            return [v for v in values if v]
 
     def redact(self, text: str | None, extra: Iterable[str] = ()) -> str | None:
         if text is None:

@@ -25,6 +25,7 @@
   const els = {
     headerControls: document.getElementById('header-controls'),
     runBadge: document.getElementById('run-badge'),
+    freshRunBtn: document.getElementById('fresh-run-btn'),
     logoutBtn: document.getElementById('logout-btn'),
     authView: document.getElementById('auth-view'),
     authLockedNotice: document.getElementById('auth-locked-notice'),
@@ -34,6 +35,7 @@
     loginError: document.getElementById('login-error'),
     workspaceView: document.getElementById('workspace-view'),
     position: document.getElementById('position'),
+    runNotice: document.getElementById('run-notice'),
     stepNav: document.getElementById('step-nav'),
     activePanel: document.getElementById('active-panel'),
     evidenceContent: document.getElementById('evidence-content'),
@@ -46,6 +48,7 @@
     run_id: null,
     run_number: null,
     busy: false,
+    reset_in_progress: false,
     telemetry_links: {},
     tenant_profiles: {},
   };
@@ -53,7 +56,43 @@
   let activeStep = 0;
   let activeGeneration = 0;
   let activeAbortController = null;
+  let resetInProgress = false;
+  let runNotice = null;
   let viewStates = new Map();
+
+  function isResetActive() {
+    return resetInProgress || Boolean(session.reset_in_progress);
+  }
+
+  function isAnyOpPending() {
+    if (isResetActive() || session.busy || activeAbortController !== null) {
+      return true;
+    }
+    for (const st of viewStates.values()) {
+      if (st.pending) return true;
+    }
+    return false;
+  }
+
+  function setRunNotice(kind, text) {
+    runNotice = text ? { kind, text } : null;
+  }
+
+  function renderRunNotice() {
+    if (!runNotice || !runNotice.text) {
+      els.runNotice.hidden = true;
+      els.runNotice.textContent = '';
+      els.runNotice.className = 'notice';
+      els.runNotice.setAttribute('role', 'status');
+      return;
+    }
+    els.runNotice.hidden = false;
+    els.runNotice.textContent = runNotice.text;
+    els.runNotice.className = runNotice.kind === 'error'
+      ? 'notice error'
+      : (runNotice.kind === 'ok' ? 'notice ok' : 'notice');
+    els.runNotice.setAttribute('role', runNotice.kind === 'error' ? 'alert' : 'status');
+  }
 
   function stateKey(runId, tenant) {
     return `${runId}:${tenant}`;
@@ -116,13 +155,16 @@
   }
 
   function applySession(next) {
-    const runChanged = next.run_id && next.run_id !== session.run_id;
-    const tenantChanged = next.active_tenant && next.active_tenant !== session.active_tenant;
+    const runChanged = Boolean(next.run_id && next.run_id !== session.run_id);
+    const tenantChanged = Boolean(next.active_tenant && next.active_tenant !== session.active_tenant);
     if (runChanged || tenantChanged || !next.authenticated) {
       cancelInFlightDisplay();
     }
-    if (!next.authenticated) {
+    if (!next.authenticated || runChanged) {
       viewStates = new Map();
+    }
+    if (!next.authenticated) {
+      setRunNotice(null, '');
     }
     session = next;
     render();
@@ -351,7 +393,7 @@
         type: 'button',
         id: 'run-chat-btn',
         className: 'primary',
-        disabled: st.pending,
+        disabled: st.pending || isResetActive(),
         textContent: st.pending ? 'Running…' : 'Run chat',
       });
       runBtn.addEventListener('click', () => runChat());
@@ -407,9 +449,13 @@
     const runId = session.run_id;
     els.runBadge.textContent = `Demo Run #${session.run_number}`;
     els.position.textContent = `Demo Run #${session.run_number} · Tenant ${tenant} · Step ${activeStep + 1} of ${STEPS.length} · ${STEPS[activeStep].name}`;
+    els.freshRunBtn.disabled = isAnyOpPending();
+    els.freshRunBtn.textContent = isResetActive() ? 'Preparing run…' : 'Start fresh run';
+    renderRunNotice();
 
     for (const btn of document.querySelectorAll('[data-tenant]')) {
       btn.setAttribute('aria-pressed', btn.getAttribute('data-tenant') === tenant ? 'true' : 'false');
+      btn.disabled = isResetActive();
     }
 
     renderStepNav();
@@ -480,7 +526,7 @@
   }
 
   async function handleTenantSwitch(nextTenant) {
-    if (!session.authenticated || nextTenant === session.active_tenant) return;
+    if (!session.authenticated || nextTenant === session.active_tenant || isResetActive()) return;
     cancelInFlightDisplay();
     try {
       const resp = await fetch('/api/tenant', {
@@ -502,8 +548,49 @@
     }
   }
 
+  async function handleFreshRun() {
+    if (!session.authenticated || isAnyOpPending()) return;
+    resetInProgress = true;
+    setRunNotice('info', 'Preparing fresh Demo Run…');
+    render();
+    try {
+      const resp = await fetch('/api/runs/fresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+      const data = await readJsonSafe(resp);
+      if (resp.status === 401) {
+        resetInProgress = false;
+        await refreshSession();
+        return;
+      }
+      if (resp.ok && data && data.authenticated) {
+        activeStep = 0;
+        viewStates = new Map();
+        resetInProgress = false;
+        setRunNotice(
+          'ok',
+          `Started Demo Run #${data.run_number}. Both Demo Tenants have fresh buckets, spend, and indexes.`,
+        );
+        applySession(data);
+        return;
+      }
+      const detail = (data && data.detail)
+        || `Could not start a fresh run (HTTP ${resp.status}). The previous run is still active; you can retry.`;
+      setRunNotice('error', detail);
+    } catch {
+      setRunNotice(
+        'error',
+        'Network error while starting a fresh run. The previous run is still active; you can retry.',
+      );
+    } finally {
+      resetInProgress = false;
+      render();
+    }
+  }
+
   async function runChat() {
-    if (!session.authenticated) return;
+    if (!session.authenticated || isResetActive()) return;
     const tenant = session.active_tenant;
     const runId = session.run_id;
     const st = getViewState(runId, tenant);
@@ -606,6 +693,7 @@
   }
 
   els.loginForm.addEventListener('submit', handleLogin);
+  els.freshRunBtn.addEventListener('click', handleFreshRun);
   els.logoutBtn.addEventListener('click', handleLogout);
 
   document.addEventListener('click', (event) => {

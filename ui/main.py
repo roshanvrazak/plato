@@ -18,6 +18,7 @@ from .session import (
     SessionManager,
     StaleRunError,
     TENANT_CHAT_PRESETS,
+    TenantCreds,
     TenantRole,
     UnauthenticatedError,
 )
@@ -261,7 +262,101 @@ def create_app(
                 status_code=409,
                 content={"detail": "Another presenter session is currently active."},
             )
+        except SessionBusyError as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
         return sessions.public_state(token, telemetry_links=runtime_settings.telemetry_links())
+
+    @app.post("/api/runs/fresh")
+    async def fresh_run(request: Request):
+        runtime_settings, sessions, gateway = get_runtime(request)
+        _verify_same_origin(request, runtime_settings)
+        token = request.cookies.get(runtime_settings.cookie_name)
+        try:
+            session, candidate_run_id, candidate_run_number = sessions.begin_reset(token)
+        except UnauthenticatedError:
+            return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+        except SessionLockedError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Another presenter session is currently active."},
+            )
+        except SessionBusyError as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+        committed = False
+        try:
+            provision_token = (
+                runtime_settings.demo_provision_token.get_secret_value().strip()
+                if runtime_settings.demo_provision_token is not None
+                else ""
+            )
+            if not provision_token:
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "Fresh demo run provisioning is not configured on this server."},
+                )
+
+            try:
+                prov_a = await gateway.provision_demo_tenant(
+                    provision_token=provision_token,
+                    role="A",
+                    run_id=candidate_run_id,
+                )
+                sessions.register_ephemeral_secret(prov_a.api_key)
+                prov_b = await gateway.provision_demo_tenant(
+                    provision_token=provision_token,
+                    role="B",
+                    run_id=candidate_run_id,
+                )
+                sessions.register_ephemeral_secret(prov_b.api_key)
+            except GatewayUpstreamError as exc:
+                safe_detail = sessions.redact(str(exc)) or "Provisioning failed."
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "detail": (
+                            f"Could not start a fresh run ({safe_detail}) "
+                            "The previous run is still active; you can retry."
+                        )
+                    },
+                )
+            except Exception:
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "detail": (
+                            "Could not start a fresh run due to an unexpected provisioning error. "
+                            "The previous run is still active; you can retry."
+                        )
+                    },
+                )
+
+            try:
+                sessions.commit_reset(
+                    session,
+                    run_id=candidate_run_id,
+                    run_number=candidate_run_number,
+                    tenant_a=TenantCreds(
+                        role="A",
+                        api_key=prov_a.api_key,
+                        tenant_id=prov_a.tenant_id,
+                        name=prov_a.name,
+                    ),
+                    tenant_b=TenantCreds(
+                        role="B",
+                        api_key=prov_b.api_key,
+                        tenant_id=prov_b.tenant_id,
+                        name=prov_b.name,
+                    ),
+                )
+                committed = True
+            except UnauthenticatedError:
+                return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+
+            return sessions.public_state(token, telemetry_links=runtime_settings.telemetry_links())
+        finally:
+            if not committed:
+                sessions.abort_reset(session)
 
     @app.post("/api/chat")
     async def chat(body: ChatRequest, request: Request):

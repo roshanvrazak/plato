@@ -1,5 +1,7 @@
 services:
   gateway:
+    environment:
+      DEMO_PROVISION_TOKEN: ${DEMO_PROVISION_TOKEN:-}
     ports: !reset []
 
   otel-collector:
