@@ -65,6 +65,36 @@ class FakeGatewayServer:
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path != "/v1/usage/summary":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                api_key = self.headers.get("X-API-Key", "")
+                tenant_tag = "A" if api_key.endswith("-a") else ("B" if api_key.endswith("-b") else "?")
+                payload = {
+                    "tenant_id": f"tenant-{tenant_tag.lower()}",
+                    "tenant_name": f"demo-{tenant_tag.lower()}",
+                    "window": "europe_london_day",
+                    "day_start_utc": "2026-01-15T00:00:00+00:00",
+                    "currency": "GBP_pence",
+                    "spent_today_pence": "0.0000",
+                    "daily_budget_pence": "100.0000" if tenant_tag == "A" else "0.3500",
+                    "request_count": 0,
+                    "simulated_request_count": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "latest_request_id": None,
+                    "has_simulated_usage": False,
+                    "pricing_note": "Simulated local spend only; zero provider billing.",
+                }
+                body_bytes = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body_bytes)))
+                self.end_headers()
+                self.wfile.write(body_bytes)
+
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""

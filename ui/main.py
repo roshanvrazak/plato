@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+from decimal import Decimal, InvalidOperation
 import json
 import time
 from contextlib import asynccontextmanager
@@ -92,6 +93,29 @@ def _extract_assistant_content(data: dict[str, Any] | None) -> str | None:
     if isinstance(first.get("text"), str):
         return first["text"]
     return None
+
+
+def _parse_non_negative_decimal_str(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if not isinstance(value, (str, int, float)):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return f"{dec.quantize(Decimal('0.0001')):.4f}"
+
+
+def _parse_non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def _extract_error_code(resp: GatewayResponse) -> str | None:
@@ -761,6 +785,162 @@ def create_app(
             event_generator(),
             media_type="text/event-stream",
             headers=resp_headers,
+        )
+
+    @app.get("/api/evidence/spend")
+    async def evidence_spend(tenant: TenantRole, run_id: str, request: Request):
+        runtime_settings, sessions, gateway = get_runtime(request)
+        token = request.cookies.get(runtime_settings.cookie_name)
+        try:
+            session = sessions.require_session(token)
+        except UnauthenticatedError:
+            return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+        except SessionLockedError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Another presenter session is currently active."},
+            )
+
+        if tenant != session.active_tenant or run_id != session.run_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "status": "unavailable",
+                    "tenant": tenant,
+                    "run_id": run_id,
+                    "status_code": 409,
+                    "error": "Active tenant or demo run changed.",
+                },
+            )
+
+        creds = session.tenants[tenant]
+        try:
+            gw_resp = await gateway.get_usage_summary(api_key=creds.api_key)
+        except GatewayUpstreamError:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status": "unavailable",
+                    "tenant": tenant,
+                    "run_id": run_id,
+                    "status_code": 502,
+                    "error": "Gateway unavailable",
+                },
+            )
+
+        if tenant != session.active_tenant or run_id != session.run_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "status": "unavailable",
+                    "tenant": tenant,
+                    "run_id": run_id,
+                    "status_code": 409,
+                    "error": "Active tenant or demo run changed during usage read.",
+                },
+            )
+
+        if gw_resp.status_code >= 400:
+            err_summary, _ = _extract_error_summary(gw_resp)
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status": "unavailable",
+                    "tenant": tenant,
+                    "run_id": run_id,
+                    "status_code": gw_resp.status_code,
+                    "error": sessions.redact(err_summary),
+                },
+            )
+
+        data = gw_resp.json_body
+        if not isinstance(data, dict):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status": "unavailable",
+                    "tenant": tenant,
+                    "run_id": run_id,
+                    "status_code": gw_resp.status_code,
+                    "error": "Gateway returned an invalid usage summary.",
+                },
+            )
+
+        spent_str = _parse_non_negative_decimal_str(data.get("spent_today_pence"))
+        if spent_str is None:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status": "unavailable",
+                    "tenant": tenant,
+                    "run_id": run_id,
+                    "status_code": gw_resp.status_code,
+                    "error": "Gateway returned an incomplete usage summary.",
+                },
+            )
+
+        budget_str = _parse_non_negative_decimal_str(data.get("daily_budget_pence"))
+        req_count = _parse_non_negative_int(data.get("request_count"))
+        sim_count = _parse_non_negative_int(data.get("simulated_request_count"))
+        in_tokens = _parse_non_negative_int(data.get("input_tokens"))
+        out_tokens = _parse_non_negative_int(data.get("output_tokens"))
+        raw_latest_req = data.get("latest_request_id")
+        latest_req_id = (
+            sessions.redact(raw_latest_req.strip())
+            if isinstance(raw_latest_req, str) and raw_latest_req.strip()
+            else None
+        )
+        raw_day_start = data.get("day_start_utc")
+        day_start_utc = (
+            sessions.redact(raw_day_start.strip())
+            if isinstance(raw_day_start, str) and raw_day_start.strip()
+            else None
+        )
+        raw_window = data.get("window")
+        window = (
+            sessions.redact(raw_window.strip())
+            if isinstance(raw_window, str) and raw_window.strip()
+            else "europe_london_day"
+        )
+        raw_currency = data.get("currency")
+        currency = (
+            sessions.redact(raw_currency.strip())
+            if isinstance(raw_currency, str) and raw_currency.strip()
+            else "GBP_pence"
+        )
+        raw_note = data.get("pricing_note")
+        pricing_note = (
+            sessions.redact(raw_note.strip())
+            if isinstance(raw_note, str) and raw_note.strip()
+            else "Simulated local spend only; zero provider billing."
+        )
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "status": "available",
+                "tenant": tenant,
+                "run_id": run_id,
+                "window": window,
+                "day_start_utc": day_start_utc,
+                "currency": currency,
+                "spent_today_pence": spent_str,
+                "daily_budget_pence": budget_str,
+                "request_count": req_count,
+                "simulated_request_count": sim_count,
+                "input_tokens": in_tokens,
+                "output_tokens": out_tokens,
+                "latest_request_id": latest_req_id,
+                "has_simulated_usage": bool(data.get("has_simulated_usage", (sim_count or 0) > 0)),
+                "pricing_note": pricing_note,
+            },
         )
 
     @app.post("/api/rag/upload")

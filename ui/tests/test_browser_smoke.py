@@ -126,7 +126,8 @@ def test_evidence_workspace_browser_smoke(live_ui_server, fake_gateway):
             assert page_a.locator("#step-nav button").count() == 4
             assert page_a.locator("#active-panel").is_visible()
             assert page_a.locator("#evidence-sidebar").is_visible()
-            assert "Unavailable" in page_a.locator("#evidence-sidebar").inner_text()
+            page_a.locator("#evidence-sidebar .spend-zero").wait_for(state="visible")
+            assert "Verified zero" in page_a.locator("#evidence-sidebar").inner_text()
             body_text = page_a.locator("body").inner_text()
             assert "Sample data only" not in body_text
             assert "Prototype layout switcher" not in body_text

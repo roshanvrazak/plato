@@ -122,6 +122,12 @@
         ragUploadResult: null,
         ragQueryResult: null,
         latest: null,
+        spendState: {
+          status: 'idle',
+          data: null,
+          error: null,
+          reqSeq: 0,
+        },
       });
     }
     return viewStates.get(key);
@@ -197,6 +203,7 @@
   }
 
   function applySession(next) {
+    const wasAuth = Boolean(session.authenticated);
     const runChanged = Boolean(next.run_id && next.run_id !== session.run_id);
     const tenantChanged = Boolean(next.active_tenant && next.active_tenant !== session.active_tenant);
     if (runChanged || tenantChanged || !next.authenticated) {
@@ -210,6 +217,9 @@
     }
     session = next;
     render();
+    if (next.authenticated && (!wasAuth || runChanged || tenantChanged)) {
+      refreshSpendEvidence(next.active_tenant, next.run_id);
+    }
   }
 
   function cancelInFlightDisplay() {
@@ -469,6 +479,74 @@
     container.appendChild(details);
   }
 
+  function isVerifiedZeroSpend(spentStr) {
+    return typeof spentStr === 'string' && /^0(?:\.0+)?$/.test(spentStr.trim());
+  }
+
+  function buildSpendDisplay(spendState) {
+    const s = spendState || { status: 'idle', data: null, error: null };
+    if (s.status === 'pending' || s.status === 'idle') {
+      return el(
+        'div',
+        { className: 'evidence-row' },
+        el('span', { className: 'evidence-label', textContent: 'Simulated spend today' }),
+        el('span', { className: 'spend-value spend-pending', textContent: 'Pending…' }),
+        el('small', { textContent: 'Fetching recorded Europe/London day usage from gateway.' }),
+      );
+    }
+    if (s.status === 'unavailable' || !s.data || typeof s.data.spent_today_pence !== 'string') {
+      return el(
+        'div',
+        { className: 'evidence-row' },
+        el('span', { className: 'evidence-label', textContent: 'Simulated spend today' }),
+        el('span', { className: 'spend-value spend-unavailable', textContent: 'Unavailable' }),
+        el('small', { textContent: s.error || 'Usage summary unavailable.' }),
+        el('small', { textContent: 'Not a verified zero. Retry when the gateway responds.' }),
+      );
+    }
+    const spent = s.data.spent_today_pence.trim();
+    const isZero = isVerifiedZeroSpend(spent);
+    return el(
+      'div',
+      { className: 'evidence-row' },
+      el('span', { className: 'evidence-label', textContent: 'Simulated spend today' }),
+      el(
+        'div',
+        { className: 'spend-inline' },
+        el('strong', {
+          className: `spend-value ${isZero ? 'spend-zero' : 'spend-recorded'}`,
+          textContent: `${spent}p`,
+        }),
+        el('span', {
+          className: `meta-pill ${isZero ? 'spend-pill-zero' : 'spend-pill-recorded'}`,
+          textContent: isZero ? 'Verified zero' : 'Recorded spend',
+        }),
+      ),
+      el('small', { textContent: 'Europe/London day · simulated spend only (zero billing)' }),
+    );
+  }
+
+  function renderTelemetryLinks(target) {
+    const links = session.telemetry_links || {};
+    const linkEntries = [];
+    if (links.grafana_url) linkEntries.push(['Grafana (authenticated)', links.grafana_url]);
+    if (links.tempo_url) linkEntries.push(['Tempo (authenticated)', links.tempo_url]);
+    if (!linkEntries.length) return;
+    const linksBox = el('div', { className: 'links-list' });
+    linksBox.appendChild(
+      el('small', {
+        className: 'telemetry-note',
+        textContent: 'Requires separate authenticated private access. Do not use anonymous admin views.',
+      }),
+    );
+    for (const [label, href] of linkEntries) {
+      linksBox.appendChild(
+        el('a', { href, target: '_blank', rel: 'noopener noreferrer', textContent: label }),
+      );
+    }
+    target.appendChild(linksBox);
+  }
+
   function renderEvidenceItems(target, tenant, runId, st) {
     clearNode(target);
     const profile = currentProfile(tenant);
@@ -499,15 +577,7 @@
       );
     }
 
-    list.appendChild(
-      el(
-        'div',
-        { className: 'evidence-row' },
-        el('span', { className: 'evidence-label', textContent: 'Simulated spend today' }),
-        el('strong', { textContent: 'Unavailable' }),
-        el('small', { textContent: 'Recorded usage summary endpoint is not connected in this slice.' }),
-      ),
-    );
+    list.appendChild(buildSpendDisplay(st.spendState));
 
     list.appendChild(
       el(
@@ -552,19 +622,168 @@
     }
 
     target.appendChild(list);
+    renderTelemetryLinks(target);
+  }
 
-    const links = session.telemetry_links || {};
-    const linkEntries = [];
-    if (links.grafana_url) linkEntries.push(['Grafana (authenticated)', links.grafana_url]);
-    if (links.tempo_url) linkEntries.push(['Tempo (authenticated)', links.tempo_url]);
-    if (linkEntries.length) {
-      const linksBox = el('div', { className: 'links-list' });
-      for (const [label, href] of linkEntries) {
-        linksBox.appendChild(
-          el('a', { href, target: '_blank', rel: 'noopener noreferrer', textContent: label }),
-        );
+  function makeTableRow(label, valueNode) {
+    return el(
+      'tr',
+      null,
+      el('th', { scope: 'row', textContent: label }),
+      el('td', null, valueNode),
+    );
+  }
+
+  function renderEvidenceDetailPanel(target, tenant, runId, st) {
+    clearNode(target);
+    const spendState = st.spendState || { status: 'idle', data: null, error: null };
+    const latest = st.latest;
+
+    const refreshBtn = el('button', {
+      type: 'button',
+      id: 'refresh-evidence-btn',
+      disabled: spendState.status === 'pending' || isResetActive(),
+      textContent: spendState.status === 'pending' ? 'Refreshing…' : 'Refresh evidence',
+    });
+    refreshBtn.addEventListener('click', () => refreshSpendEvidence(tenant, runId));
+
+    target.appendChild(el('div', { className: 'actions form-actions' }, refreshBtn));
+    target.appendChild(buildSpendDisplay(spendState));
+
+    const tbody = el('tbody', null);
+    tbody.appendChild(makeTableRow('Demo Tenant', el('span', { textContent: `Tenant ${tenant}` })));
+    tbody.appendChild(makeTableRow('Demo Run', el('code', { textContent: `Demo Run #${session.run_number} (${runId})` })));
+
+    if (spendState.status === 'available' && spendState.data) {
+      const d = spendState.data;
+      tbody.appendChild(makeTableRow('Window', el('span', { textContent: 'Europe/London day' })));
+      if (d.day_start_utc) {
+        tbody.appendChild(makeTableRow('Day start (UTC)', el('code', { textContent: d.day_start_utc })));
       }
-      target.appendChild(linksBox);
+      tbody.appendChild(makeTableRow('Recorded spend', el('code', { textContent: `${d.spent_today_pence}p` })));
+      if (typeof d.daily_budget_pence === 'string' && d.daily_budget_pence) {
+        tbody.appendChild(makeTableRow('Daily budget', el('code', { textContent: `${d.daily_budget_pence}p` })));
+      }
+      if (typeof d.request_count === 'number') {
+        tbody.appendChild(makeTableRow('Recorded requests', el('code', { textContent: String(d.request_count) })));
+      }
+      if (typeof d.simulated_request_count === 'number') {
+        tbody.appendChild(makeTableRow('Simulated requests', el('code', { textContent: String(d.simulated_request_count) })));
+      }
+      if (typeof d.input_tokens === 'number') {
+        tbody.appendChild(makeTableRow('Input tokens', el('code', { textContent: String(d.input_tokens) })));
+      }
+      if (typeof d.output_tokens === 'number') {
+        tbody.appendChild(makeTableRow('Output tokens', el('code', { textContent: String(d.output_tokens) })));
+      }
+      if (d.latest_request_id) {
+        tbody.appendChild(makeTableRow('Latest recorded request ID', el('code', { textContent: d.latest_request_id })));
+      }
+      if (d.pricing_note) {
+        tbody.appendChild(makeTableRow('Pricing note', el('span', { textContent: d.pricing_note })));
+      }
+    }
+
+    tbody.appendChild(
+      makeTableRow(
+        'Latest browser status',
+        el('span', { textContent: statusSummary(st.pending ? (st.result || { pending: true }) : latest) }),
+      ),
+    );
+    if (latest && latest.request_id) {
+      tbody.appendChild(makeTableRow('Request ID', el('code', { textContent: latest.request_id })));
+    }
+    if (latest && latest.trace_id) {
+      tbody.appendChild(makeTableRow('Trace ID', el('code', { textContent: latest.trace_id })));
+    }
+    if (latest && latest.retry_after) {
+      tbody.appendChild(makeTableRow('Retry-After', el('code', { textContent: `${latest.retry_after}s` })));
+    }
+
+    target.appendChild(el('table', { className: 'evidence-table' }, tbody));
+    renderTelemetryLinks(target);
+  }
+
+  function updateEvidenceDisplays() {
+    if (!session.authenticated || !session.active_tenant || !session.run_id) return;
+    const tenant = session.active_tenant;
+    const runId = session.run_id;
+    const st = getViewState(runId, tenant);
+    renderEvidenceItems(els.evidenceContent, tenant, runId, st);
+    if (activeStep === 3) {
+      const panelEvidence = document.getElementById('evidence-panel-detail');
+      if (panelEvidence) {
+        renderEvidenceDetailPanel(panelEvidence, tenant, runId, st);
+      }
+    }
+  }
+
+  async function refreshSpendEvidence(targetTenant, targetRunId) {
+    if (!session.authenticated) return;
+    const tenant = targetTenant || session.active_tenant;
+    const runId = targetRunId || session.run_id;
+    if (!tenant || !runId) return;
+
+    const st = getViewState(runId, tenant);
+    const nextSeq = (st.spendState ? st.spendState.reqSeq : 0) + 1;
+    st.spendState = {
+      status: 'pending',
+      data: null,
+      error: null,
+      reqSeq: nextSeq,
+    };
+    if (session.active_tenant === tenant && session.run_id === runId) {
+      updateEvidenceDisplays();
+    }
+
+    const isStillCurrent = () => (
+      session.authenticated
+      && session.run_id === runId
+      && session.active_tenant === tenant
+      && viewStates.get(stateKey(runId, tenant)) === st
+      && st.spendState.reqSeq === nextSeq
+    );
+
+    try {
+      const url = `/api/evidence/spend?tenant=${encodeURIComponent(tenant)}&run_id=${encodeURIComponent(runId)}`;
+      const resp = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+      const data = await readJsonSafe(resp);
+      if (!isStillCurrent()) return;
+      if (resp.status === 401) {
+        await refreshSession();
+        return;
+      }
+      if (
+        resp.ok
+        && data
+        && data.status === 'available'
+        && typeof data.spent_today_pence === 'string'
+        && data.spent_today_pence.trim() !== ''
+      ) {
+        st.spendState = {
+          status: 'available',
+          data,
+          error: null,
+          reqSeq: nextSeq,
+        };
+      } else {
+        st.spendState = {
+          status: 'unavailable',
+          data: null,
+          error: (data && (data.error || data.detail)) || `Usage summary unavailable (HTTP ${resp.status})`,
+          reqSeq: nextSeq,
+        };
+      }
+      updateEvidenceDisplays();
+    } catch {
+      if (!isStillCurrent()) return;
+      st.spendState = {
+        status: 'unavailable',
+        data: null,
+        error: 'Network error while fetching recorded usage summary.',
+        reqSeq: nextSeq,
+      };
+      updateEvidenceDisplays();
     }
   }
 
@@ -688,8 +907,8 @@
       els.activePanel.appendChild(searchActions);
       els.activePanel.appendChild(queryResultBox);
     } else {
-      const evidenceBox = el('div', { className: 'result' });
-      renderEvidenceItems(evidenceBox, tenant, runId, st);
+      const evidenceBox = el('div', { className: 'result', id: 'evidence-panel-detail' });
+      renderEvidenceDetailPanel(evidenceBox, tenant, runId, st);
       els.activePanel.appendChild(evidenceBox);
     }
   }
@@ -948,6 +1167,9 @@
       if (myGeneration === activeGeneration && session.run_id === runId && session.active_tenant === tenant) {
         st.pending = false;
         render();
+        if (st.result && st.result.ok) {
+          refreshSpendEvidence(tenant, runId);
+        }
       }
     }
   }
@@ -1202,6 +1424,9 @@
       if (isCurrent()) {
         st.pending = false;
         render();
+        if (st.result && st.result.ok) {
+          refreshSpendEvidence(tenant, runId);
+        }
       }
     }
   }
@@ -1410,6 +1635,9 @@
     if (targetStep !== null) {
       activeStep = Number(targetStep);
       render();
+      if (activeStep === 3) {
+        refreshSpendEvidence(session.active_tenant, session.run_id);
+      }
       const heading = document.getElementById('active-title');
       if (heading) heading.focus();
     }
