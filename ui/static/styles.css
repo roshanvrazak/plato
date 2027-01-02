@@ -313,6 +313,59 @@ summary {
   font-weight: 600;
 }
 
+.rag-scope {
+  margin-top: .5rem;
+  font-size: .92rem;
+  color: var(--muted);
+}
+
+.chunk-list {
+  display: grid;
+  gap: .65rem;
+  margin-top: .5rem;
+}
+
+.chunk-card {
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+  padding: .75rem;
+  background: #fff;
+  display: grid;
+  gap: .4rem;
+}
+
+.chunk-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+
+.meta-pill {
+  display: inline-block;
+  padding: .1rem .4rem;
+  border-radius: .2rem;
+  background: var(--soft);
+  color: var(--ink);
+  font: 600 .78rem/1.3 ui-monospace, monospace;
+}
+
+.rank-pill {
+  background: var(--green);
+  color: #fff;
+}
+
+.chunk-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.chunk-source {
+  font-family: ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 52rem) {
   .workspace {
     grid-template-columns: minmax(0, 1fr) minmax(11rem, 13.5rem);

@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .gateway_client import GatewayClient, GatewayResponse, GatewayUpstreamError
+from .samples import DEMO_INDEX_NAME, SampleKind, get_sample
 from .session import (
     InvalidPassphraseError,
     SessionBusyError,
@@ -60,6 +61,21 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, le=2048)
 
 
+class RagUploadRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    tenant: TenantRole
+    run_id: str
+    sample_kind: SampleKind
+
+
+class RagQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    tenant: TenantRole
+    run_id: str
+    query: str = Field(min_length=1, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
 def _extract_assistant_content(data: dict[str, Any] | None) -> str | None:
     if not data:
         return None
@@ -74,6 +90,19 @@ def _extract_assistant_content(data: dict[str, Any] | None) -> str | None:
         return message["content"]
     if isinstance(first.get("text"), str):
         return first["text"]
+    return None
+
+
+def _extract_error_code(resp: GatewayResponse) -> str | None:
+    data = resp.json_body
+    if not isinstance(data, dict):
+        return None
+    detail = data.get("detail")
+    if isinstance(detail, dict) and isinstance(detail.get("code"), str) and detail["code"]:
+        return detail["code"]
+    err = data.get("error")
+    if isinstance(err, dict) and isinstance(err.get("type"), str) and err["type"]:
+        return err["type"]
     return None
 
 
@@ -637,6 +666,262 @@ def create_app(
             event_generator(),
             media_type="text/event-stream",
             headers=resp_headers,
+        )
+
+    @app.post("/api/rag/upload")
+    async def rag_upload(body: RagUploadRequest, request: Request):
+        runtime_settings, sessions, gateway = get_runtime(request)
+        _verify_same_origin(request, runtime_settings)
+        token = request.cookies.get(runtime_settings.cookie_name)
+        try:
+            session = sessions.require_session(token)
+        except UnauthenticatedError:
+            return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+        except SessionLockedError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Another presenter session is currently active."},
+            )
+
+        if body.tenant != session.active_tenant:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Active tenant changed. Switch back before uploading."},
+            )
+
+        try:
+            op = sessions.start_operation(
+                session,
+                kind="rag_upload",
+                tenant=body.tenant,
+                run_id=body.run_id,
+            )
+        except (StaleRunError, SessionBusyError) as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+        sample = get_sample(body.tenant, body.sample_kind)
+        creds = session.tenants[body.tenant]
+        try:
+            gw_resp = await gateway.rag_upload_document(
+                api_key=creds.api_key,
+                index_name=sample.index_name,
+                filename=sample.filename,
+                content_bytes=sample.content_bytes,
+                media_type=sample.media_type,
+            )
+        except GatewayUpstreamError:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status_code": 502,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "index": sample.index_name,
+                    "document_id": None,
+                    "filename": sample.filename,
+                    "revision": None,
+                    "chunk_count": None,
+                    "outcome": None,
+                    "request_id": None,
+                    "trace_id": None,
+                    "retry_after": None,
+                    "error": "Gateway unavailable",
+                    "error_code": None,
+                },
+            )
+        finally:
+            sessions.finish_operation(session, op.op_id)
+
+        headers: dict[str, str] = {}
+        if gw_resp.retry_after:
+            headers["Retry-After"] = gw_resp.retry_after
+
+        if gw_resp.status_code >= 400:
+            err_summary, _ = _extract_error_summary(gw_resp)
+            err_code = _extract_error_code(gw_resp)
+            return JSONResponse(
+                status_code=gw_resp.status_code,
+                headers=headers,
+                content={
+                    "ok": False,
+                    "status_code": gw_resp.status_code,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "index": sample.index_name,
+                    "document_id": None,
+                    "filename": sample.filename,
+                    "revision": None,
+                    "chunk_count": None,
+                    "outcome": None,
+                    "request_id": sessions.redact(gw_resp.request_id),
+                    "trace_id": sessions.redact(gw_resp.trace_id),
+                    "retry_after": sessions.redact(gw_resp.retry_after),
+                    "error": sessions.redact(err_summary),
+                    "error_code": sessions.redact(err_code),
+                },
+            )
+
+        data = gw_resp.json_body or {}
+        doc_id = data.get("document_id")
+        filename = data.get("filename") if isinstance(data.get("filename"), str) else sample.filename
+        outcome = data.get("outcome")
+        return JSONResponse(
+            status_code=gw_resp.status_code,
+            headers=headers,
+            content={
+                "ok": True,
+                "status_code": gw_resp.status_code,
+                "tenant": body.tenant,
+                "run_id": op.run_id,
+                "index": sessions.redact(str(data.get("index") or sample.index_name)),
+                "document_id": sessions.redact(str(doc_id)) if doc_id is not None else None,
+                "filename": sessions.redact(filename),
+                "revision": data.get("revision") if isinstance(data.get("revision"), int) else None,
+                "chunk_count": data.get("chunk_count") if isinstance(data.get("chunk_count"), int) else None,
+                "outcome": sessions.redact(str(outcome)) if outcome is not None else None,
+                "request_id": sessions.redact(gw_resp.request_id),
+                "trace_id": sessions.redact(gw_resp.trace_id),
+                "retry_after": sessions.redact(gw_resp.retry_after),
+                "error": None,
+                "error_code": None,
+            },
+        )
+
+    @app.post("/api/rag/query")
+    async def rag_query(body: RagQueryRequest, request: Request):
+        runtime_settings, sessions, gateway = get_runtime(request)
+        _verify_same_origin(request, runtime_settings)
+        token = request.cookies.get(runtime_settings.cookie_name)
+        try:
+            session = sessions.require_session(token)
+        except UnauthenticatedError:
+            return JSONResponse(status_code=401, content={"detail": "Presenter sign-in required"})
+        except SessionLockedError:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Another presenter session is currently active."},
+            )
+
+        if body.tenant != session.active_tenant:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "Active tenant changed. Switch back before searching."},
+            )
+
+        query = body.query.strip()
+        if not query:
+            return JSONResponse(status_code=422, content={"detail": "Query must not be empty"})
+        if len(query) > 1000:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "Query must be at most 1000 characters"},
+            )
+
+        try:
+            op = sessions.start_operation(
+                session,
+                kind="rag_query",
+                tenant=body.tenant,
+                run_id=body.run_id,
+            )
+        except (StaleRunError, SessionBusyError) as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+        creds = session.tenants[body.tenant]
+        try:
+            gw_resp = await gateway.rag_query(
+                api_key=creds.api_key,
+                index_name=DEMO_INDEX_NAME,
+                query=query,
+                top_k=body.top_k,
+            )
+        except GatewayUpstreamError:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "status_code": 502,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "index": DEMO_INDEX_NAME,
+                    "query": query,
+                    "results": [],
+                    "request_id": None,
+                    "trace_id": None,
+                    "retry_after": None,
+                    "error": "Gateway unavailable",
+                    "error_code": None,
+                },
+            )
+        finally:
+            sessions.finish_operation(session, op.op_id)
+
+        headers: dict[str, str] = {}
+        if gw_resp.retry_after:
+            headers["Retry-After"] = gw_resp.retry_after
+
+        if gw_resp.status_code >= 400:
+            err_summary, _ = _extract_error_summary(gw_resp)
+            err_code = _extract_error_code(gw_resp)
+            if gw_resp.status_code == 404 and err_code == "index_not_found":
+                err_summary = (
+                    f"Index '{DEMO_INDEX_NAME}' has not been created for Tenant {body.tenant} yet. "
+                    "Upload a sample document first."
+                )
+            return JSONResponse(
+                status_code=gw_resp.status_code,
+                headers=headers,
+                content={
+                    "ok": False,
+                    "status_code": gw_resp.status_code,
+                    "tenant": body.tenant,
+                    "run_id": op.run_id,
+                    "index": DEMO_INDEX_NAME,
+                    "query": query,
+                    "results": [],
+                    "request_id": sessions.redact(gw_resp.request_id),
+                    "trace_id": sessions.redact(gw_resp.trace_id),
+                    "retry_after": sessions.redact(gw_resp.retry_after),
+                    "error": sessions.redact(err_summary),
+                    "error_code": sessions.redact(err_code),
+                },
+            )
+
+        data = gw_resp.json_body or {}
+        raw_results = data.get("results")
+        safe_results: list[dict[str, Any]] = []
+        if isinstance(raw_results, list):
+            for item in raw_results:
+                if not isinstance(item, dict):
+                    continue
+                safe_results.append(
+                    {
+                        "document_id": sessions.redact(str(item.get("document_id", ""))),
+                        "filename": sessions.redact(str(item.get("filename", ""))),
+                        "revision": item.get("revision") if isinstance(item.get("revision"), int) else None,
+                        "position": item.get("position") if isinstance(item.get("position"), int) else None,
+                        "text": sessions.redact(str(item.get("text", ""))),
+                    }
+                )
+
+        return JSONResponse(
+            status_code=gw_resp.status_code,
+            headers=headers,
+            content={
+                "ok": True,
+                "status_code": gw_resp.status_code,
+                "tenant": body.tenant,
+                "run_id": op.run_id,
+                "index": sessions.redact(str(data.get("index") or DEMO_INDEX_NAME)),
+                "query": query,
+                "results": safe_results,
+                "request_id": sessions.redact(gw_resp.request_id),
+                "trace_id": sessions.redact(gw_resp.trace_id),
+                "retry_after": sessions.redact(gw_resp.retry_after),
+                "error": None,
+                "error_code": None,
+            },
         )
 
     return app
