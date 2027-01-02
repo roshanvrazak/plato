@@ -116,6 +116,17 @@ class GatewayClient:
             _header_or_none(response.headers, "retry-after"),
         )
 
+    async def get_usage_summary(self, *, api_key: str) -> GatewayResponse:
+        try:
+            response = await self._client.get(
+                "/v1/usage/summary",
+                headers={"X-API-Key": api_key},
+            )
+        except httpx.HTTPError as exc:
+            raise GatewayUpstreamError(f"Gateway request failed: {exc.__class__.__name__}") from None
+
+        return _to_gateway_response(response)
+
     async def rag_upload_document(
         self,
         *,

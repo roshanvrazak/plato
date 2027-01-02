@@ -323,6 +323,81 @@ summary {
   font-weight: 600;
 }
 
+.telemetry-note {
+  color: var(--muted);
+  border-left: .2rem solid var(--warn-border);
+  padding-left: .45rem;
+}
+
+.spend-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+
+.spend-value {
+  display: inline-block;
+  font: 700 .95rem/1.3 ui-monospace, monospace;
+  padding: .1rem .4rem;
+  border-radius: .2rem;
+}
+
+.spend-pending {
+  background: var(--soft);
+  color: var(--muted);
+  border: 1px dashed var(--line);
+}
+
+.spend-unavailable {
+  background: var(--reject-bg);
+  color: #7c2d12;
+  border: 1px solid #d48c6a;
+}
+
+.spend-zero {
+  background: var(--soft);
+  color: var(--green);
+}
+
+.spend-recorded {
+  background: var(--warn-bg);
+  color: var(--ink);
+  border: 1px solid var(--warn-border);
+}
+
+.spend-pill-zero {
+  background: var(--soft);
+  color: var(--green);
+}
+
+.spend-pill-recorded {
+  background: var(--warn-bg);
+  color: var(--ink);
+  border: 1px solid var(--warn-border);
+}
+
+.evidence-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: .8rem;
+  font-size: .92rem;
+}
+
+.evidence-table th,
+.evidence-table td {
+  padding: .45rem .5rem;
+  border-top: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.evidence-table th {
+  width: 40%;
+  color: var(--muted);
+  font-weight: 600;
+}
+
 .rag-scope {
   margin-top: .5rem;
   font-size: .92rem;

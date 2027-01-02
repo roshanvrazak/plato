@@ -7,7 +7,7 @@ from .auth import Tenant, require_tenant
 from .rate_limit import LimitResult, limiter
 from .observability import setup_observability, log
 from decimal import Decimal
-from .budget import check_budget
+from .budget import check_budget, get_daily_usage_summary
 from .pricing import estimate_cost_pence
 
 
@@ -113,6 +113,11 @@ async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok"}
+
+
+@app.get("/v1/usage/summary")
+async def usage_summary(tenant: Tenant = Depends(require_tenant)):
+    return await get_daily_usage_summary(tenant)
 
 
 @app.post("/internal/demo/tenants")

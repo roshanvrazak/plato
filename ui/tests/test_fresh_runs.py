@@ -78,6 +78,30 @@ class ProvisioningFakeGateway:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path != "/v1/usage/summary":
+                    self._send(404, {"detail": "not found"})
+                    return
+                self._send(
+                    200,
+                    {
+                        "tenant_id": "tenant-fresh",
+                        "tenant_name": "demo-fresh",
+                        "window": "europe_london_day",
+                        "day_start_utc": "2026-01-15T00:00:00+00:00",
+                        "currency": "GBP_pence",
+                        "spent_today_pence": "0.0000",
+                        "daily_budget_pence": "100.0000",
+                        "request_count": 0,
+                        "simulated_request_count": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "latest_request_id": None,
+                        "has_simulated_usage": False,
+                        "pricing_note": "Simulated local spend only; zero provider billing.",
+                    },
+                )
+
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
