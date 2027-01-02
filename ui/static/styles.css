@@ -244,6 +244,11 @@ header {
   background: var(--reject-bg);
 }
 
+.stopped {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+}
+
 .price-badge {
   display: inline-block;
   padding: .1rem .45rem;

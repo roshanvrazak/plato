@@ -100,8 +100,12 @@
 
   function statusSummary(result) {
     if (!result) return 'No request yet';
-    if (result.pending) return 'Sending request…';
-    if (result.ok) return `${result.status_code} JSON response`;
+    if (result.pending) return result.streaming ? 'Streaming…' : 'Sending request…';
+    if (result.stopped) return 'Stream stopped';
+    if (result.streaming) return 'Streaming…';
+    if (result.ok) {
+      return result.is_stream ? `${result.status_code} Stream complete` : `${result.status_code} JSON response`;
+    }
     return `${result.status_code} Request rejected`;
   }
 
@@ -136,6 +140,16 @@
     }
     if (session.run_id && session.active_tenant) {
       const st = getViewState(session.run_id, session.active_tenant);
+      if (st.pending && st.result && st.result.is_stream) {
+        st.result = {
+          ...st.result,
+          pending: false,
+          streaming: false,
+          stopped: true,
+          ok: false,
+        };
+        st.latest = st.result;
+      }
       st.pending = false;
     }
   }
@@ -176,7 +190,7 @@
 
   function renderChatResult(container, st) {
     clearNode(container);
-    if (st.pending) {
+    if (st.pending && !(st.result && st.result.is_stream)) {
       container.appendChild(el('div', { role: 'status', className: 'status', textContent: 'Sending request…' }));
       container.appendChild(el('p', { className: 'muted', textContent: 'Waiting for gateway JSON response…' }));
       return;
@@ -188,25 +202,45 @@
       return;
     }
 
+    const statusClass = res.stopped
+      ? 'status stopped'
+      : (res.streaming || res.pending || res.ok ? 'status' : 'status rejected');
     const statusEl = el('div', {
       role: 'status',
-      className: `status${res.ok ? '' : ' rejected'}`,
+      className: statusClass,
       textContent: statusSummary(res),
     });
     container.appendChild(statusEl);
 
-    const outputText = res.ok
-      ? (res.content || '(Empty completion)')
-      : (res.error || 'Request failed');
+    let outputText;
+    if (res.streaming || res.stopped || res.ok) {
+      outputText = res.content || (res.streaming ? 'Waiting for first chunk…' : '(Empty completion)');
+    } else {
+      outputText = res.error || 'Request failed';
+    }
     container.appendChild(el('div', { className: 'result-output', textContent: outputText }));
+
+    if (!res.ok && !res.streaming && !res.stopped && res.retry_after) {
+      container.appendChild(
+        el('p', {
+          className: 'notice',
+          textContent: `Retry after ${res.retry_after}s before trying again.`,
+        }),
+      );
+    }
 
     const details = el('details', null, el('summary', { textContent: 'Request details' }));
     const list = el('div', { className: 'detail-list' });
-    list.appendChild(makeDetailRow('HTTP status', String(res.status_code)));
+    if (res.status_code) {
+      list.appendChild(makeDetailRow('HTTP status', String(res.status_code)));
+    }
     if (res.model) {
       list.appendChild(makeDetailRow('Model', res.model));
     }
     list.appendChild(makeDetailRow('Pricing', res.simulated_price ? 'Simulated price' : 'Free local alias'));
+    if (res.is_stream && typeof res.chunk_count === 'number') {
+      list.appendChild(makeDetailRow('Chunks received', String(res.chunk_count)));
+    }
     if (res.request_id) {
       list.appendChild(makeDetailRow('Request ID', res.request_id));
     }
@@ -271,7 +305,7 @@
         'div',
         { className: 'evidence-row' },
         el('span', { className: 'evidence-label', textContent: 'Latest status' }),
-        el('strong', { textContent: st.pending ? 'Sending request…' : statusSummary(latest) }),
+        el('strong', { textContent: statusSummary(st.pending ? (st.result || { pending: true }) : latest) }),
       ),
     );
 
@@ -356,7 +390,15 @@
       });
       runBtn.addEventListener('click', () => runChat());
 
-      const actions = el('div', { className: 'actions form-actions' }, runBtn);
+      const streamBtn = el('button', {
+        type: 'button',
+        id: 'run-stream-chat-btn',
+        disabled: st.pending,
+        textContent: st.pending && st.result && st.result.streaming ? 'Streaming…' : 'Run streaming chat',
+      });
+      streamBtn.addEventListener('click', () => runStreamChat());
+
+      const actions = el('div', { className: 'actions form-actions' }, runBtn, streamBtn);
       const resultBox = el('div', { className: 'result', id: 'chat-result' });
       renderChatResult(resultBox, st);
 
@@ -599,6 +641,260 @@
         activeAbortController = null;
       }
       if (myGeneration === activeGeneration && session.run_id === runId && session.active_tenant === tenant) {
+        st.pending = false;
+        render();
+      }
+    }
+  }
+
+  function updateStreamOutputInPlace(st) {
+    const resultBox = document.getElementById('chat-result');
+    if (!resultBox) return;
+    const outputEl = resultBox.querySelector('.result-output');
+    if (outputEl && st.result) {
+      outputEl.textContent = st.result.content || 'Waiting for first chunk…';
+    }
+  }
+
+  async function runStreamChat() {
+    if (!session.authenticated) return;
+    const tenant = session.active_tenant;
+    const runId = session.run_id;
+    const st = getViewState(runId, tenant);
+    const prompt = (st.prompt || '').trim();
+    if (!prompt) {
+      st.result = {
+        ok: false,
+        status_code: 422,
+        tenant,
+        run_id: runId,
+        error: 'Prompt must not be empty',
+        raw_detail: null,
+        request_id: null,
+        trace_id: null,
+        retry_after: null,
+        model: null,
+        simulated_price: false,
+        is_stream: true,
+      };
+      render();
+      return;
+    }
+
+    cancelInFlightDisplay();
+    const myGeneration = activeGeneration;
+    const controller = new AbortController();
+    activeAbortController = controller;
+    const profile = currentProfile(tenant);
+
+    const isCurrent = () => (
+      myGeneration === activeGeneration
+      && session.run_id === runId
+      && session.active_tenant === tenant
+    );
+
+    st.pending = true;
+    st.result = {
+      ok: false,
+      is_stream: true,
+      streaming: true,
+      stopped: false,
+      pending: true,
+      status_code: 0,
+      tenant,
+      run_id: runId,
+      request_id: null,
+      trace_id: null,
+      retry_after: null,
+      model: profile ? profile.model : null,
+      simulated_price: Boolean(profile && profile.simulated_price),
+      content: '',
+      chunk_count: 0,
+      error: null,
+      raw_detail: null,
+    };
+    st.latest = st.result;
+    render();
+
+    try {
+      const resp = await fetch('/api/chat/stream', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({ tenant, run_id: runId, prompt }),
+      });
+
+      if (!isCurrent()) return;
+
+      if (resp.status === 401) {
+        await refreshSession();
+        return;
+      }
+
+      const reqId = resp.headers.get('x-request-id');
+      const traceId = resp.headers.get('x-trace-id');
+      const retryAfter = resp.headers.get('retry-after');
+
+      if (!resp.ok) {
+        const rawText = await resp.text();
+        if (!isCurrent()) return;
+        let data = null;
+        try {
+          data = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          data = null;
+        }
+        const errResult = (data && typeof data.ok === 'boolean')
+          ? {
+              ...data,
+              is_stream: true,
+              streaming: false,
+              stopped: false,
+              pending: false,
+              request_id: data.request_id || reqId,
+              trace_id: data.trace_id || traceId,
+              retry_after: data.retry_after || retryAfter,
+            }
+          : {
+              ok: false,
+              is_stream: true,
+              streaming: false,
+              stopped: false,
+              pending: false,
+              status_code: resp.status,
+              tenant,
+              run_id: runId,
+              request_id: reqId,
+              trace_id: traceId,
+              retry_after: retryAfter,
+              model: profile ? profile.model : null,
+              simulated_price: Boolean(profile && profile.simulated_price),
+              content: null,
+              error: (data && data.detail) || `Request failed (HTTP ${resp.status})`,
+              raw_detail: rawText || null,
+            };
+        st.result = errResult;
+        st.latest = errResult;
+        return;
+      }
+
+      st.result = {
+        ...st.result,
+        status_code: resp.status,
+        request_id: reqId,
+        trace_id: traceId,
+        retry_after: retryAfter,
+      };
+      st.latest = st.result;
+      renderEvidenceItems(els.evidenceContent, tenant, runId, st);
+
+      if (!resp.body || typeof resp.body.getReader !== 'function') {
+        throw new Error('Streaming response body unavailable');
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let sawDone = false;
+
+      const handleLine = (rawLine) => {
+        if (!isCurrent()) return;
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload) return;
+        if (payload === '[DONE]') {
+          sawDone = true;
+          return;
+        }
+        let evt = null;
+        try {
+          evt = JSON.parse(payload);
+        } catch {
+          return;
+        }
+        if (!evt || typeof evt !== 'object') return;
+        const choices = evt.choices;
+        if (Array.isArray(choices) && choices.length > 0) {
+          const delta = choices[0] && choices[0].delta;
+          if (delta && typeof delta.content === 'string' && delta.content.length > 0) {
+            st.result.content += delta.content;
+            st.result.chunk_count += 1;
+            updateStreamOutputInPlace(st);
+          }
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (!isCurrent()) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel error
+          }
+          return;
+        }
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+          handleLine(line);
+          if (sawDone) break;
+        }
+        if (sawDone) break;
+      }
+
+      if (!isCurrent()) return;
+
+      const tail = decoder.decode();
+      if (tail || buffer) {
+        for (const line of (buffer + tail).split('\n')) {
+          handleLine(line);
+          if (sawDone) break;
+        }
+      }
+
+      if (!isCurrent()) return;
+
+      st.result = {
+        ...st.result,
+        ok: true,
+        pending: false,
+        streaming: false,
+        stopped: false,
+      };
+      st.latest = st.result;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!isCurrent()) return;
+      const errResult = {
+        ok: false,
+        is_stream: true,
+        streaming: false,
+        stopped: false,
+        pending: false,
+        status_code: 0,
+        tenant,
+        run_id: runId,
+        request_id: st.result ? st.result.request_id : null,
+        trace_id: st.result ? st.result.trace_id : null,
+        retry_after: null,
+        model: profile ? profile.model : null,
+        simulated_price: Boolean(profile && profile.simulated_price),
+        content: null,
+        error: 'Network error while streaming from the UI service.',
+        raw_detail: null,
+      };
+      st.result = errResult;
+      st.latest = errResult;
+    } finally {
+      if (activeAbortController === controller) {
+        activeAbortController = null;
+      }
+      if (isCurrent()) {
         st.pending = false;
         render();
       }

@@ -68,3 +68,37 @@ class GatewayClient:
             trace_id=_header_or_none(response.headers, "x-trace-id"),
             retry_after=_header_or_none(response.headers, "retry-after"),
         )
+
+    async def open_chat_stream(
+        self,
+        *,
+        api_key: str,
+        body: dict[str, Any],
+    ) -> tuple[httpx.Response, str | None, str | None, str | None]:
+        """Open an upstream SSE chat stream before committing HTTP 200.
+
+        Caller is responsible for closing the returned ``httpx.Response`` in a
+        ``finally`` block.
+        """
+        payload = {
+            **body,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        request = self._client.build_request(
+            "POST",
+            "/v1/chat/completions",
+            headers={"X-API-Key": api_key},
+            json=payload,
+        )
+        try:
+            response = await self._client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            raise GatewayUpstreamError(f"Gateway stream failed: {exc.__class__.__name__}") from None
+
+        return (
+            response,
+            _header_or_none(response.headers, "x-request-id"),
+            _header_or_none(response.headers, "x-trace-id"),
+            _header_or_none(response.headers, "retry-after"),
+        )
