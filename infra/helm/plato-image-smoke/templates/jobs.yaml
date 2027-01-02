@@ -1,0 +1,20 @@
+{{- range $module, $reference := dict "gateway" .Values.gatewayImage "ui" .Values.uiImage }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ printf "%s-%s" $.Release.Name $module | quote }}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: check
+          image: {{ required (printf "%sImage must be set to the published image digest" $module) $reference | quote }}
+          imagePullPolicy: Always
+          command: ["python", "-c"]
+          args:
+            - {{ printf "import importlib.util; assert importlib.util.find_spec('%s.main') is not None" $module | quote }}
+{{- end }}

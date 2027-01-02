@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plato · Evidence workspace</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header>
+    <div class="shell masthead">
+      <div>
+        <p class="eyebrow">Plato · Evidence workspace</p>
+        <h1>Gateway walkthrough</h1>
+      </div>
+      <div id="header-controls" class="header-controls" hidden>
+        <div>
+          <p class="eyebrow">Active Demo Tenant</p>
+          <div class="actions" role="group" aria-label="Active Demo Tenant">
+            <button type="button" data-tenant="A" aria-pressed="true">Tenant A</button>
+            <button type="button" data-tenant="B" aria-pressed="false">Tenant B</button>
+          </div>
+        </div>
+        <div class="header-meta">
+          <span id="run-badge" class="run-badge">Demo Run #1</span>
+          <button type="button" id="fresh-run-btn">Start fresh run</button>
+          <button type="button" id="logout-btn">Sign out</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section id="auth-view" class="panel auth-card" aria-labelledby="auth-title" hidden>
+      <p class="eyebrow">Presenter sign-in</p>
+      <h2 id="auth-title">Open the live Evidence workspace</h2>
+      <p id="auth-message" class="muted">Enter the demo passphrase to start a presenter session.</p>
+      <p id="auth-locked-notice" class="notice" role="status" hidden>
+        Another presenter session is currently active. Sign out from that browser or wait for idle timeout before signing in here.
+      </p>
+      <form id="login-form" autocomplete="off">
+        <label for="passphrase-input">Passphrase</label>
+        <input id="passphrase-input" name="passphrase" type="password" required autocomplete="current-password">
+        <div class="actions form-actions">
+          <button type="submit" id="login-btn" class="primary">Sign in</button>
+        </div>
+        <p id="login-error" class="status rejected" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section id="workspace-view" hidden>
+      <p id="position" class="eyebrow position-line" role="status"></p>
+      <p id="run-notice" class="notice" role="status" hidden></p>
+      <div id="layout" class="workspace">
+        <nav id="step-nav" class="route" aria-label="Walkthrough steps"></nav>
+        <section id="active-panel" class="panel active" aria-labelledby="active-title"></section>
+        <aside id="evidence-sidebar" class="panel" aria-label="Current request evidence">
+          <h2>Request evidence</h2>
+          <div id="evidence-content"></div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+apiVersion: v2
+name: plato-image-smoke
+description: Disposable cold-pull check for the Plato AWS deployment rehearsal
+version: 0.1.0
+type: application

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, time
 from . import db
 from .auth import Tenant
 from .observability import meter
+from .pricing import SIMULATED_MODELS
 from opentelemetry import trace
 
 
@@ -115,3 +116,66 @@ async def check_budget(
         estimated_cost_pence=estimated_cost,
         retry_after_seconds=0,
     )
+
+
+def _format_pence(value: Decimal) -> str:
+    return f"{Decimal(value).quantize(Decimal('0.0001')):.4f}"
+
+
+async def get_daily_usage_summary(
+    tenant: Tenant, now: datetime | None = None
+) -> dict:
+    """Return recorded usage summary for the tenant's Europe/London calendar day."""
+    start_utc = start_of_day_london_utc(now)
+
+    async with db.conn() as c:
+        row = await c.fetchrow(
+            """
+            SELECT
+                COALESCE(SUM(cost_pence), 0)::NUMERIC AS spent_today_pence,
+                COUNT(*)::INT AS request_count,
+                COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+                COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+                COUNT(*) FILTER (WHERE model = ANY($3::TEXT[]))::INT AS simulated_request_count,
+                (
+                    SELECT request_id::TEXT
+                    FROM usage_log
+                    WHERE tenant_id = $1
+                      AND status_code < 400
+                      AND created_at >= $2
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1
+                ) AS latest_request_id
+            FROM usage_log
+            WHERE tenant_id = $1
+              AND status_code < 400
+              AND created_at >= $2
+            """,
+            tenant.id,
+            start_utc,
+            list(SIMULATED_MODELS),
+        )
+
+    spent = Decimal(row["spent_today_pence"] or 0)
+    request_count = int(row["request_count"] or 0)
+    simulated_request_count = int(row["simulated_request_count"] or 0)
+    input_tokens = int(row["input_tokens"] or 0)
+    output_tokens = int(row["output_tokens"] or 0)
+    latest_request_id = row["latest_request_id"]
+
+    return {
+        "tenant_id": tenant.id,
+        "tenant_name": tenant.name,
+        "window": "europe_london_day",
+        "day_start_utc": start_utc.isoformat(),
+        "currency": "GBP_pence",
+        "spent_today_pence": _format_pence(spent),
+        "daily_budget_pence": _format_pence(tenant.daily_budget_pence),
+        "request_count": request_count,
+        "simulated_request_count": simulated_request_count,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "latest_request_id": latest_request_id,
+        "has_simulated_usage": simulated_request_count > 0,
+        "pricing_note": "Simulated local spend only; zero provider billing.",
+    }

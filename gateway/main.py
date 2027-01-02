@@ -2,12 +2,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, Request
 from fastapi.responses import JSONResponse
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from . import db, llm, rag
+from . import db, demo_provision, llm, rag
 from .auth import Tenant, require_tenant
 from .rate_limit import LimitResult, limiter
 from .observability import setup_observability, log
 from decimal import Decimal
-from .budget import check_budget
+from .budget import check_budget, get_daily_usage_summary
 from .pricing import estimate_cost_pence
 
 
@@ -113,6 +113,26 @@ async def _enforce_policies(tenant: Tenant, body: dict) -> JSONResponse | None:
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok"}
+
+
+@app.get("/v1/usage/summary")
+async def usage_summary(tenant: Tenant = Depends(require_tenant)):
+    return await get_daily_usage_summary(tenant)
+
+
+@app.post("/internal/demo/tenants")
+async def create_demo_tenant(request: Request):
+    demo_provision.verify_provision_token(request.headers.get("x-demo-provision-token"))
+    try:
+        raw_body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Request body must be valid JSON"},
+        )
+    req = demo_provision.parse_provision_request(raw_body)
+    created = await demo_provision.provision_demo_tenant(req)
+    return JSONResponse(status_code=201, content=created)
 
 
 @app.post("/v1/chat/completions")
