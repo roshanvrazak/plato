@@ -188,6 +188,16 @@ header {
   background: var(--warn-bg);
 }
 
+.notice.ok {
+  border-left-color: var(--green);
+  background: var(--soft);
+}
+
+.notice.error {
+  border-left-color: #a34818;
+  background: var(--reject-bg);
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 10.5rem minmax(0, 1fr) minmax(14rem, 19rem);

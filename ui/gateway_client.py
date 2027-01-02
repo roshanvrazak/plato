@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -8,6 +8,15 @@ import httpx
 
 class GatewayUpstreamError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class ProvisionedTenant:
+    tenant_id: str
+    name: str
+    role: str
+    run_id: str
+    api_key: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -145,3 +154,63 @@ class GatewayClient:
             raise GatewayUpstreamError(f"Gateway request failed: {exc.__class__.__name__}") from None
 
         return _to_gateway_response(response)
+
+    async def provision_demo_tenant(
+        self,
+        *,
+        provision_token: str,
+        role: str,
+        run_id: str,
+    ) -> ProvisionedTenant:
+        try:
+            response = await self._client.post(
+                "/internal/demo/tenants",
+                headers={"X-Demo-Provision-Token": provision_token},
+                json={"role": role, "run_id": run_id},
+            )
+        except httpx.HTTPError as exc:
+            raise GatewayUpstreamError(f"Tenant provisioning failed: {exc.__class__.__name__}") from None
+
+        if response.status_code != 201:
+            raise GatewayUpstreamError(
+                f"Tenant provisioning for Tenant {role} failed (HTTP {response.status_code})."
+            )
+
+        try:
+            data = response.json()
+        except ValueError:
+            raise GatewayUpstreamError(
+                f"Tenant provisioning for Tenant {role} returned invalid JSON."
+            ) from None
+
+        if not isinstance(data, dict):
+            raise GatewayUpstreamError(
+                f"Tenant provisioning for Tenant {role} returned an unexpected response."
+            )
+
+        tenant_id = data.get("tenant_id")
+        api_key = data.get("api_key")
+        name = data.get("name", "")
+        resp_role = data.get("role", role)
+        resp_run_id = data.get("run_id", run_id)
+
+        if (
+            not isinstance(tenant_id, str)
+            or not tenant_id.strip()
+            or not isinstance(api_key, str)
+            or not api_key.strip()
+            or not isinstance(name, str)
+            or resp_role != role
+            or resp_run_id != run_id
+        ):
+            raise GatewayUpstreamError(
+                f"Tenant provisioning for Tenant {role} returned incomplete credentials."
+            )
+
+        return ProvisionedTenant(
+            tenant_id=tenant_id.strip(),
+            name=name.strip(),
+            role=role,
+            run_id=run_id,
+            api_key=api_key.strip(),
+        )
