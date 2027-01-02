@@ -1,0 +1,42 @@
+services:
+  gateway:
+    ports: !reset []
+
+  otel-collector:
+    ports: !reset []
+
+  tempo:
+    ports: !reset []
+
+  prometheus:
+    ports: !reset []
+
+  loki:
+    ports: !reset []
+
+  grafana:
+    ports: !reset []
+
+  ui:
+    build: ../../ui
+    environment:
+      GATEWAY_URL: http://gateway:8000
+      DEMO_PASSPHRASE: ${DEMO_PASSPHRASE:?Set DEMO_PASSPHRASE before starting the evidence workspace}
+      DEMO_TENANT_A_KEY: ${DEMO_TENANT_A_KEY:?Set DEMO_TENANT_A_KEY before starting the evidence workspace}
+      DEMO_TENANT_B_KEY: ${DEMO_TENANT_B_KEY:?Set DEMO_TENANT_B_KEY before starting the evidence workspace}
+      DEMO_PROVISION_TOKEN: ${DEMO_PROVISION_TOKEN:-}
+      SESSION_IDLE_TIMEOUT_SECONDS: ${SESSION_IDLE_TIMEOUT_SECONDS:-3600}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      GRAFANA_URL: ${GRAFANA_URL:-}
+      TEMPO_URL: ${TEMPO_URL:-}
+    ports:
+      - "127.0.0.1:${PLATO_UI_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      gateway:
+        condition: service_started
